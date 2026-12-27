@@ -1,83 +1,112 @@
-# FreshKart Checkout Experiment – A/B Test Analysis
+# FreshKart – Checkout A/B Experiment
 
-An end-to-end analysis comparing two checkout experiences for FreshKart, a fictional grocery-delivery application.
+## Project Overview
 
-The project investigates whether replacing the existing three-step checkout (A) with a redesigned one-page checkout (B) improves purchase conversion without negatively affecting other important performance metrics.
+FreshKart is a fictional grocery-delivery platform used to study the impact of checkout design on purchasing behavior.
 
-The experiment follows a predefined testing plan, including sample-size calculations, statistical tests, guardrail checks, and a final business decision.
+This project evaluates two checkout implementations through a controlled A/B experiment:
 
-**Important:** All records were generated for educational purposes. FreshKart is fictional, and the findings should only be interpreted within this simulated experiment.
+- **Control (A):** The existing checkout process, which consists of three steps.
+- **Treatment (B):** A redesigned checkout interface that combines the process into a single page.
 
-## Experiment Outcome
+The objective is to determine whether simplifying the checkout journey increases purchase conversion while keeping performance and customer-related metrics within acceptable limits.
 
-**Decision: Do not launch the new checkout yet.**
+The analysis covers experiment planning, synthetic data generation, data-quality checks, statistical inference, performance guardrails, and the final release recommendation.
 
-Version B achieved a conversion rate improvement of 0.92 percentage points, with a 95% confidence interval between 0.23 and 1.61 percentage points.
+**Data disclaimer:** The dataset is entirely synthetic and was created for educational and analytical purposes. FreshKart does not represent a real business, and the reported findings are specific to this simulated experiment.
 
-Despite this improvement, the new checkout increased average page-loading time by 0.110 seconds. The difference was statistically significant (p = 1.58e-14), exceeding the experiment's predefined guardrail threshold of 0.0167.
+## Results at a Glance
 
-The conversion improvement is promising, but the performance issue needs to be addressed before another launch decision.
+<badge color="danger">Release decision: Hold</badge>
 
-For the complete statistical analysis, methodology, and business recommendations, see [EXPERIMENT_REPORT.md](EXPERIMENT_REPORT.md).
+The experiment produced a positive conversion result, but the redesigned checkout did not satisfy all predefined performance requirements.
 
-## Repository Structure
-
-| File / Directory | Description |
+| Evaluation metric | Finding |
 |---|---|
-| `AB_PLAN.md` | Documents the original hypotheses, experiment design, sample-size requirements, and decision criteria. |
-| `generate_data.py` | Generates the synthetic experiment dataset using seed 42. |
-| `checkout_ab_test.csv` | Generated dataset containing 30,150 records and eight columns, including 150 duplicate records. |
-| `analysis.py` | Contains the complete analysis, statistical calculations, and numbered output sections. |
-| `EXPERIMENT_REPORT.md` | Presents the findings, interpretation, limitations, and final recommendation. |
-| `ai_verification_log.md` | Records the AI-assisted review, including the prompt, original response, and evaluation of its claims. |
-| `requirements.txt` | Lists the Python dependencies and their versions. |
-| `figures/` | Contains the five visualizations produced during the analysis. |
+| Conversion improvement | +0.92 percentage points |
+| Conversion 95% CI | 0.23 to 1.61 percentage points |
+| Conversion significance | p = 0.0093 |
+| Additional page-load time | 0.110 seconds |
+| Page-load significance | p = 1.58e-14 |
+| Adjusted significance threshold | 0.0167 |
+| Final decision | Do not launch B |
 
-### Generated Visualizations
+The redesigned checkout improved purchasing conversion, but its loading-time regression exceeded the experiment's predefined guardrail.
 
-- `fig1_conversion_by_group.png` – Comparison of purchase conversion between the two checkout versions, including confidence intervals.
-- `fig2_order_value_distribution.png` – Distribution of order values for customers who completed purchases.
-- `fig3_cumulative_daily_pvalue.png` – Daily cumulative p-values, illustrating the risks of repeatedly checking experiment results.
-- `fig4_conversion_by_device_segment.png` – Exploratory comparison of conversion across mobile and desktop users.
-- `fig5_page_load_by_group.png` – Comparison of average loading time, used to evaluate the performance guardrail.
+The appropriate next step is to optimize the new implementation and evaluate it in a subsequent controlled experiment.
 
-## Running the Project
+For the full statistical evidence, methodology, and interpretation, refer to [EXPERIMENT_REPORT.md](EXPERIMENT_REPORT.md).
 
-Python 3.13 is used for this project.
+## Project Files
 
-To reproduce the results, open a terminal in the repository directory and install the required packages:
+| Component | Purpose |
+|---|---|
+| `AB_PLAN.md` | Defines the experiment objectives, hypotheses, allocation strategy, sample-size planning, and release conditions. |
+| `generate_data.py` | Creates the simulated checkout dataset with a fixed random seed. |
+| `checkout_ab_test.csv` | Contains 30,150 generated records across eight columns, including 150 duplicate records. |
+| `analysis.py` | Implements data preparation, statistical evaluation, validation procedures, and result generation. |
+| `EXPERIMENT_REPORT.md` | Provides the complete analysis and documents the business decision. |
+| `ai_verification_log.md` | Contains the AI review prompt, its original response, and the independent assessment of its conclusions. |
+| `requirements.txt` | Specifies the external Python packages required to execute the project. |
+| `figures/` | Stores the five charts generated by the analytical workflow. |
+
+## Visual Outputs
+
+The analysis generates the following figures automatically:
+
+1. `fig1_conversion_by_group.png` – Conversion-rate comparison between the control and treatment groups, with confidence intervals.
+2. `fig2_order_value_distribution.png` – Distribution of completed-purchase values.
+3. `fig3_cumulative_daily_pvalue.png` – Evolution of cumulative statistical significance across experiment days, highlighting repeated-testing concerns.
+4. `fig4_conversion_by_device_segment.png` – Exploratory conversion comparison across mobile and desktop devices.
+5. `fig5_page_load_by_group.png` – Loading-time comparison used to assess the performance constraint.
+
+## Installation and Execution
+
+**Required Python version:** 3.13
+
+First, navigate to the project directory and install the dependencies:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Generate the dataset:
+Create the experiment dataset:
 
 ```bash
 python generate_data.py
 ```
 
-Run the analysis:
+Execute the analytical pipeline:
 
 ```bash
 python analysis.py
 ```
 
-On macOS or Linux, use `python3` instead if the `python` command is unavailable.
+For environments where Python is invoked through `python3`, use that command instead.
 
-### Execution Notes
+### Execution Workflow
 
-- The data-generation script recreates `checkout_ab_test.csv`.
-- The analysis script runs the statistical procedures and prints results across sections 1–11.
-- The five charts are generated automatically and saved under `figures/`.
-- A complete analysis run takes approximately 17 seconds.
-- Random operations use `np.random.default_rng` with seed 42, allowing the same results to be reproduced across runs with the specified environment.
+The project follows this execution sequence:
 
-## Development Environment
+1. `generate_data.py` produces the synthetic CSV dataset.
+2. `analysis.py` loads and validates the generated records.
+3. Data preparation and exploratory analysis are performed.
+4. Statistical tests evaluate the primary metric and secondary performance measures.
+5. Additional procedures examine statistical power, repeated testing, and customer segments.
+6. The AI-generated interpretation is checked against independently calculated results.
+7. Visualizations are exported to the `figures/` directory.
 
-The analysis was developed and executed using the following versions:
+All five figures are recreated during a complete analysis run.
 
-| Component | Version |
+The full execution process takes approximately 17 seconds under the recorded development environment.
+
+Randomized operations are initialized using NumPy's `default_rng` with seed `42` to support reproducibility.
+
+## Technical Environment
+
+The following software versions were used during development and validation:
+
+| Technology | Version |
 |---|---|
 | Python | 3.13.18 |
 | NumPy | 2.2.6 |
@@ -85,26 +114,30 @@ The analysis was developed and executed using the following versions:
 | SciPy | 1.18.1 |
 | Matplotlib | 3.11.2 |
 
-## Project Timeline
+## Development Effort
 
-The following table shows the estimated time allocated to each stage compared with the approximate time spent completing it.
+The following breakdown compares the estimated allocation with the approximate time spent on each project activity.
 
-| Stage | Planned (min) | Actual (min) |
+| Activity | Estimated (min) | Actual (min) |
 |---|---:|---:|
-| Experiment design | 35 | 29 |
-| Data generation and inspection | 40 | 34 |
-| Data validation and exploratory analysis | 35 | 29 |
-| Primary metric evaluation | 50 | 42 |
-| Secondary metric and guardrail analysis | 35 | 29 |
-| Power calculations and peeking audit | 35 | 29 |
-| Segment analysis and AI verification | 30 | 25 |
-| Final recommendation and documentation | 40 | 33 |
-| **Total** | **300** | **250** |
+| Experiment specification | 35 | 29 |
+| Synthetic data creation and inspection | 40 | 34 |
+| Data quality and exploratory investigation | 35 | 29 |
+| Conversion analysis | 50 | 42 |
+| Secondary metrics and performance checks | 35 | 29 |
+| Statistical power and repeated-testing assessment | 35 | 29 |
+| Device segmentation and AI output validation | 30 | 25 |
+| Reporting and final decision | 40 | 33 |
+| **Overall effort** | **300** | **250** |
 
-## Key Takeaway
+## Final Assessment
 
-This project demonstrates how an A/B test should be evaluated using more than its primary success metric.
+The experiment illustrates why a successful A/B test cannot be judged exclusively by its primary conversion metric.
 
-Although the redesigned checkout increased purchase conversion, the page-loading regression violated a condition established before the experiment started.
+Although the one-page checkout generated a statistically significant improvement in purchases, it also introduced a measurable performance regression that violated a condition defined in the original experiment plan.
 
-The final recommendation therefore prioritizes the predefined decision framework: improve the performance of Version B, then evaluate the updated implementation through another controlled test.
+The release decision therefore remains **Do Not Launch**.
+
+Further development should focus on reducing the loading-time overhead without sacrificing the conversion improvement. Any revised implementation should undergo another controlled experiment before being considered for production deployment.
+
+The central lesson is that a statistically significant improvement in one metric does not automatically justify a product release when predefined guardrails are violated.

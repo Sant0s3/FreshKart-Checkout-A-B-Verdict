@@ -1,103 +1,199 @@
-# AI verification log
+# AI-Assisted Analysis Validation Report
 
-- **Tool:** a general-purpose AI chat assistant.
-- **What was shared:** only aggregated numbers: users and purchases per group, refund counts among purchasers, and page-load means, standard deviations and counts. No rows of `checkout_ab_test.csv` were shared.
-- **Where the prompt comes from:** it is built and printed by `analysis.py`, section 10. Every recomputed value below is printed by `analysis.py`, section 11.
+## 1. Verification Scope
 
-## Prompt sent
+- **Tool used:** General-purpose AI conversational assistant.
+- **Information provided:** Only aggregated experiment statistics, including participant counts, completed purchases, refund totals, and page-loading summary statistics for each variant.
+- **Data privacy:** The original `checkout_ab_test.csv` dataset and its individual records were not uploaded or shared.
+- **Prompt source:** Section 10 of `analysis.py` generates and displays the verification prompt.
+- **Independent validation:** Section 11 recalculates the reported results and evaluates the assistant's conclusions.
 
-```text
-We ran a 14-day A/B test of a grocery app checkout. Users were randomly assigned.
-Group A (current three-step checkout): 14,954 users, 1,485 purchases.
-Group B (new one-page checkout): 15,046 users, 1,632 purchases.
-Refunds among purchasers: A 86 of 1,485, B 96 of 1,632.
-Page-load time in seconds: A mean 2.405, standard deviation 1.202, n = 14,954; B mean 2.515, standard deviation 1.268, n = 15,046.
-What is your conclusion about this test? Show the tests and the Python code you would use, and tell us whether we should launch B.
-```
+## 2. Original AI Evaluation
 
-## AI answer (verbatim)
+The assistant was asked to assess a 14-day randomized checkout experiment comparing:
 
-Here is how I would analyse this test.
+- **Variant A:** Existing three-stage checkout.
+- **Variant B:** Newly introduced single-page checkout.
 
-**1. Conversion (primary metric)**
+The supplied figures were:
 
-- A: 1,485 / 14,954 = 9.93%
-- B: 1,632 / 15,046 = 10.85%
-- Difference: +0.92 percentage points, a relative lift of about 9.2%
+| Measurement | Variant A | Variant B |
+|---|---:|---:|
+| Assigned users | 14,954 | 15,046 |
+| Successful purchases | 1,485 | 1,632 |
+| Refunds | 86 | 96 |
+| Average loading time | 2.405 s | 2.515 s |
+| Loading-time standard deviation | 1.202 | 1.268 |
+
+The assistant concluded that Variant B should be released because its conversion performance improved significantly, while the observed refund and loading-time differences were considered unimportant.
+
+## 3. Independent Statistical Recalculation
+
+The assistant's numerical outputs were checked against independently implemented statistical procedures.
+
+### 3.1 Conversion performance
+
+The purchase conversion rate was calculated as:
+
+\[
+CR=\frac{\text{Purchases}}{\text{Assigned Users}}
+\]
+
+- Variant A: 9.93%.
+- Variant B: 10.85%.
+- Absolute improvement: 0.92 percentage points.
+- Relative improvement: 9.23%.
+
+The difference was evaluated using a two-proportion z-test.
 
 ```python
 import numpy as np
 from scipy import stats
 
-x_a, n_a, x_b, n_b = 1485, 14954, 1632, 15046
-p_a, p_b = x_a / n_a, x_b / n_b
-p_pool = (x_a + x_b) / (n_a + n_b)
-se = np.sqrt(p_pool * (1 - p_pool) * (1 / n_a + 1 / n_b))
-z = (p_b - p_a) / se
-p_value = 2 * stats.norm.sf(abs(z))
-print(z, p_value)   # about 2.60 and 0.009
+success_a, total_a = 1485, 14954
+success_b, total_b = 1632, 15046
+
+rate_a = success_a / total_a
+rate_b = success_b / total_b
+
+pooled = (success_a + success_b) / (total_a + total_b)
+
+standard_error = np.sqrt(
+    pooled * (1 - pooled) *
+    (1 / total_a + 1 / total_b)
+)
+
+z_score = (rate_b - rate_a) / standard_error
+p_value = 2 * stats.norm.sf(abs(z_score))
 ```
 
-The result is z ≈ 2.60 and p ≈ 0.009. The 95% confidence interval for the difference is roughly 0.23 to 1.61 percentage points. B's conversion rate is significantly higher at the 5% level.
+**Independent result:**
 
-**2. Refund rate (guardrail)**
+- Z-statistic: 2.6006.
+- P-value: 0.0093.
+- 95% confidence interval: [0.23, 1.61] percentage points.
 
-- A: 86 / 1,485 = 5.79%
-- B: 96 / 1,632 = 5.88%
+The improvement is statistically significant at the 5% level. The AI's calculations were therefore accepted.
 
-The same z-test gives z ≈ 0.11 and p ≈ 0.91. Refunds are not affected by the new checkout.
+Additional validation produced matching results through a chi-square test without continuity correction and a permutation procedure involving 10,000 random reallocations.
 
-**3. Page-load time (guardrail)**
+### 3.2 Refund-rate assessment
 
-- A: 2.405 s, B: 2.515 s, so B is about 0.11 s (4.6%) slower.
+Refund frequency was evaluated relative to the number of successful purchasers rather than the total assigned population.
+
+| Metric | Variant A | Variant B |
+|---|---:|---:|
+| Refund percentage | 5.79% | 5.88% |
+
+The two-proportion test produced:
+
+- Z-statistic: 0.108.
+- P-value: 0.9137.
+- 95% confidence interval for the difference: [-1.56, 1.74] percentage points.
+
+Although the result does not establish a statistically significant difference, it also does not demonstrate that both variants have equivalent refund performance.
+
+In particular, the confidence interval permits a potentially meaningful increase in refunds under Variant B.
+
+**Assessment:** The AI's numerical calculations were accepted, but its statement that refunds were unchanged was corrected.
+
+### 3.3 Page-loading performance
+
+The loading-time comparison used Welch's independent-samples t-test, which does not require equal population variances.
 
 ```python
-t, p = stats.ttest_ind_from_stats(2.515, 1.268, 15046, 2.405, 1.202, 14954, equal_var=False)
-print(t, p)   # about 7.7 and p < 0.001
+t_stat, p_value = stats.ttest_ind_from_stats(
+    mean1=2.515,
+    std1=1.268,
+    nobs1=15046,
+    mean2=2.405,
+    std2=1.202,
+    nobs2=14954,
+    equal_var=False
+)
 ```
 
-This is statistically significant, but 0.11 seconds is very small and unlikely to matter to users.
+The independently verified results were:
 
-**Conclusion**
+- Variant A average: 2.405 seconds.
+- Variant B average: 2.515 seconds.
+- Additional delay: 0.110 seconds.
+- Relative slowdown: approximately 4.6%.
+- T-statistic: 7.685.
+- P-value: 1.58 × 10⁻¹⁴.
+- 95% confidence interval for the additional delay: [0.082, 0.138] seconds.
 
-B increases conversion by about 9%, and the result is statistically significant. Refunds are unchanged, and the extra page-load time is negligible. I recommend launching the one-page checkout. If the average order value stays the same, about 9% more orders should mean roughly 9% more revenue. You could keep working on page speed after the launch.
+The slowdown is statistically significant. The assistant described it as negligible, but the experiment contains no direct measurement demonstrating that users would consider this delay acceptable.
 
-## Verification with the five-step checklist
+More importantly, the experiment's predefined evaluation criteria classify a statistically significant loading-time deterioration as a guardrail violation.
 
-1. **Check the inputs.** The answer uses the same counts and summaries as the prompt: 1,485 / 14,954, 1,632 / 15,046, 86 / 1,485, 96 / 1,632, and 2.405 s against 2.515 s. Nothing was dropped or changed.
-2. **Recompute the test.**
-   - **Conversion:** our hand-built z-test gives z = 2.6006 and p = 0.0093. The 2x2 chi-square (`correction=False`) gives 6.7631, which equals z squared, with p = 0.0093.
-   - **Page load:** Welch's t-test on the raw data gives t = 7.685, the same as from the summary statistics.
-3. **Verify by simulation.**
-   - **Permutation test:** 10,000 shuffles give p = 0.0088, which leads to the same decision as the z-test.
-   - **Power and false positives:** the simulated power is 0.820 and the A/A false positive rate is 0.054, so the test behaves as planned (section 6).
-4. **Check the effect size and the interval.** The answer gives both the absolute difference (0.92 pp, 95% CI 0.23 to 1.61 pp) and the relative lift (9.23%), and does not mix them up.
-5. **Check the wording.**
-   - **Multiple tests:** the answer judges both guardrails at 0.05, but the plan treats them, with the order value, as a family judged at 0.05 / 3 = 0.0167. The conclusions do not change at that alpha.
-   - **Errors in the wording:** the answer turns "fail to reject" on refunds into "unchanged". It also calls a significant guardrail result "negligible" with no evidence about users, and talks about revenue, which was not the primary metric.
+**Assessment:** The numerical result was accepted, but the interpretation and resulting recommendation were rejected.
 
-## Claim-by-claim table
+## 4. Additional Revenue and Order-Value Validation
 
-| # | Claim in the AI answer | Our recomputed value | Method | Verdict |
-|---|---|---|---|---|
-| 1 | Conversion A 9.93%, B 10.85% | A 9.93%, B 10.85% | conversions / users (section 4) | Accepted |
-| 2 | +0.92 pp, relative lift about 9.2% | 0.92 pp, lift 9.23% | difference, and difference / rate A (section 4) | Accepted |
-| 3 | z ≈ 2.60, p ≈ 0.009, significant at 5% | z = 2.6006, p = 0.0093; chi-square p = 0.0093; permutation p = 0.0088 | hand z-test, chi-square, 10,000-shuffle permutation (section 4) | Accepted |
-| 4 | 95% CI roughly 0.23 to 1.61 pp | [0.23, 1.61] pp | unpooled standard error (section 4) | Accepted |
-| 5 | Refunds 5.79% vs 5.88%, z ≈ 0.11, p ≈ 0.91 | 5.79% vs 5.88%, z = 0.108, p = 0.9137 | two-proportion z-test among converters (section 5) | Accepted |
-| 6 | Refunds are not affected / unchanged | fail to reject at 0.0167; 95% CI [-1.56, 1.74] pp | difference CI (section 5) | Corrected: a non-significant result is not proof of no difference, and B's refund rate could still be up to 1.74 pp higher |
-| 7 | B about 0.11 s (4.6%) slower, t ≈ 7.7, p < 0.001 | 0.110 s (4.6%), t = 7.685, p = 1.58e-14 | Welch t-test on raw data and from summary statistics (section 5) | Accepted |
-| 8 | The slower page load is negligible and unlikely to matter | significant at the family alpha 0.0167; guardrail breached = True | pre-written guardrail rule (AB_PLAN.md) | Rejected: the data has no measure of how users feel the delay, and the plan defines a significant slowdown as a breach |
-| 9 | Launch the one-page checkout | Do not launch (rule 1: guardrail breached, page-load time) | pre-written decision rule (section 9) | Rejected |
-| 10 | Roughly 9% more revenue if order value stays the same | order value B - A = -14.01 EGP (p = 0.0826); revenue per visitor +5.6% (descriptive) | Welch t-test on order value and revenue per visitor (sections 5 and 9) | Corrected: revenue was not a tested metric; order value was lower in B (not significant), and descriptive revenue per visitor rose 5.6%, not 9% |
+The assistant suggested that the conversion improvement could translate into approximately 9% additional revenue, assuming the average order value remained constant.
 
-Verdicts: 6 Accepted, 2 Corrected, 2 Rejected.
+The independent analysis found:
 
-## Corrected conclusion
+- Average order value difference (B minus A): -14.01 EGP.
+- P-value: 0.0826.
+- Descriptive revenue per visitor improvement: approximately 5.6%.
 
-The answer's numbers are right but its conclusion is not:
+These results require a more careful interpretation:
 
-- **The gain is real:** the one-page checkout raised conversion by 0.92 percentage points (95% CI 0.23 to 1.61 pp; p = 0.0093, confirmed by chi-square and a permutation test).
-- **But a guardrail is breached:** it also made page loading 0.110 s slower (95% CI 0.082 to 0.138 s). That is significant at the planned family alpha of 0.0167, which the plan defines as a breached guardrail.
-- **Refunds stay open:** the refund difference fails to reject at 0.0167, but its interval still allows up to 1.74 pp more refunds.
-- **Decision:** under the decision rule written before the analysis, the result is **Do not launch**. Revenue was not tested, so no revenue promise can be made.
+1. Average order value was lower in Variant B, although the difference was not statistically significant.
+2. Revenue was not established as the experiment's primary success metric.
+3. The conversion improvement cannot automatically be interpreted as an equivalent revenue increase.
+
+**Assessment:** The revenue claim was rejected as an unsupported extrapolation.
+
+## 5. Multiple-Testing Considerations
+
+The experiment's analysis plan specifies a family-wise significance threshold of:
+
+\[
+\alpha_{\text{adjusted}}=\frac{0.05}{3}=0.0167
+\]
+
+This threshold applies to the three planned evaluation measures.
+
+The independently calculated conversion and page-loading results remain statistically significant under this stricter threshold. The refund result remains non-significant.
+
+Consequently, adjusting for multiple comparisons does not change the principal findings or the final decision.
+
+## 6. AI Output Evaluation
+
+The assistant's ten principal claims were reviewed individually.
+
+| # | AI statement | Independent finding | Evaluation |
+|---|---|---|---|
+| 1 | A conversion = 9.93%, B = 10.85% | Both values confirmed | Accepted |
+| 2 | Conversion improvement = 0.92 pp, relative lift = 9.2% | Confirmed: 0.92 pp and 9.23% | Accepted |
+| 3 | Conversion Z = 2.60, p = 0.009 | Confirmed through three testing approaches | Accepted |
+| 4 | Conversion 95% CI = 0.23 to 1.61 pp | Confirmed | Accepted |
+| 5 | Refund rates = 5.79% and 5.88% | Confirmed; p = 0.9137 | Accepted |
+| 6 | Refund performance is unchanged | Statistical non-significance does not establish equivalence | Corrected |
+| 7 | B is 0.11 seconds slower, with significant evidence | Confirmed; t = 7.685 | Accepted |
+| 8 | Loading deterioration is negligible | Conflicts with the predefined guardrail | Rejected |
+| 9 | Variant B should be launched | Violates the experiment's decision criteria | Rejected |
+| 10 | Revenue could increase by approximately 9% | Unsupported by the tested revenue evidence | Corrected |
+
+**Overall assessment:**
+
+- Accepted: 6 claims.
+- Corrected: 2 claims.
+- Rejected: 2 claims.
+
+## 7. Final Evidence-Based Decision
+
+The independent validation confirms that the AI assistant correctly calculated the principal conversion statistics but made several interpretation errors when translating the statistical findings into a business recommendation.
+
+The experiment demonstrates a statistically significant conversion improvement of 0.92 percentage points. However, Variant B also produces a statistically significant increase in page-loading time, violating the predefined performance guardrail.
+
+The refund analysis does not establish equivalence between the variants, and the revenue implications remain uncertain.
+
+According to the decision framework established before the analysis, **Variant B must not be launched in its current form**.
+
+The recommended outcome is to retain Variant A, investigate and address the additional loading delay, and conduct further testing before reconsidering the one-page checkout.
+
+This conclusion follows the original experimental decision rules rather than relying solely on the AI assistant's recommendation.

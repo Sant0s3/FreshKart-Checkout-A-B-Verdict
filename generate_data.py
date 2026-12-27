@@ -1,85 +1,119 @@
-# Imports
+"""FreshKart IP4 synthetic checkout dataset generator."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-# Settings
-TARGET_FILE = Path(__file__).resolve().parent / "checkout_experiment_data.csv"
-VISITOR_COUNT = 30_000
-COPY_COUNT = 150
-RANDOM_STATE = 42
+DEFAULT_OUTPUT = Path(__file__).resolve().parent / "checkout_ab_test.csv"
 
 
-# Who visited, on what, and which checkout they saw
-def draw_visitors(generator):
-    days = generator.integers(1, 15, VISITOR_COUNT)     # days 1 to 14
-    devices = np.where(generator.random(VISITOR_COUNT) < 0.65, "mobile", "desktop")
-    arms = np.where(generator.random(VISITOR_COUNT) < 0.5, "A", "B")
-    return days, devices, arms
+@dataclass(frozen=True)
+class SimulationConfig:
+    output_file: Path = DEFAULT_OUTPUT
+    n_visitors: int = 30_000
+    duplicate_rows: int = 150
+    master_seed: int = 20261227
+    repeat_seed: int = 77
+    mobile_share: float = 0.65
+    split_ratio_a: float = 0.50
 
 
-# Purchase decision: the chance depends on checkout version and device
-def draw_purchases(generator, devices, arms):
-    on_phone = devices == "mobile"
-    buy_chance = np.where(arms == "A",
-                          np.where(on_phone, 0.09, 0.12),
-                          np.where(on_phone, 0.10, 0.125))
-    return (generator.random(VISITOR_COUNT) < buy_chance).astype(int)
+def sample_traffic(rng: np.random.Generator, cfg: SimulationConfig) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n = cfg.n_visitors
+    visit_days = rng.integers(1, 15, size=n)
+    devices = np.where(rng.random(n) < cfg.mobile_share, "mobile", "desktop")
+    variants = np.where(rng.random(n) < cfg.split_ratio_a, "A", "B")
+    return visit_days, devices, variants
 
 
-# Order amount and refund flag, both zero for non-buyers
-def draw_orders(generator, arms, purchases):
-    bought = purchases == 1
-    amounts = np.round(np.where(bought, generator.lognormal(5.9, 0.5, VISITOR_COUNT), 0), 2)
-    refund_chance = np.where(arms == "A", 0.05, 0.065)
-    returns = np.where(bought, generator.random(VISITOR_COUNT) < refund_chance, False).astype(int)
-    return amounts, returns
+def sample_conversions(rng: np.random.Generator, devices: np.ndarray, variants: np.ndarray) -> np.ndarray:
+    is_mobile = devices == "mobile"
+    rates = np.where(
+        variants == "A",
+        np.where(is_mobile, 0.09, 0.12),
+        np.where(is_mobile, 0.10, 0.125),
+    )
+    return (rng.random(devices.size) < rates).astype(np.int64)
 
 
-# Page speed: version B is set slightly slower on average
-def draw_load_times(generator, arms):
-    return np.round(np.where(arms == "A",
-                             generator.gamma(4, 0.6, VISITOR_COUNT),
-                             generator.gamma(4, 0.625, VISITOR_COUNT)), 2)
+def sample_orders_and_refunds(
+    rng: np.random.Generator,
+    variants: np.ndarray,
+    conversions: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    buyers = conversions == 1
+    order_values = np.round(np.where(buyers, rng.lognormal(mean=5.9, sigma=0.5, size=conversions.size), 0.0), 2)
+    refund_rates = np.where(variants == "A", 0.05, 0.065)
+    refunds = np.where(buyers & (rng.random(conversions.size) < refund_rates), 1, 0).astype(np.int64)
+    return order_values, refunds
 
 
-def build_dataset():
-    # One shared generator, so the order of these calls must not change
-    generator = np.random.default_rng(RANDOM_STATE)
-    days, devices, arms = draw_visitors(generator)
-    purchases = draw_purchases(generator, devices, arms)
-    amounts, returns = draw_orders(generator, arms, purchases)
-    seconds = draw_load_times(generator, arms)
-
-    # Column names stay as they are because the analysis script reads them
-    return pd.DataFrame({
-        "user_id": np.arange(1, VISITOR_COUNT + 1),
-        "visit_day": days,
-        "device": devices,
-        "group": arms,
-        "converted": purchases,
-        "order_value_egp": amounts,
-        "refunded": returns,
-        "page_load_seconds": seconds,
-    })
+def sample_latency(rng: np.random.Generator, variants: np.ndarray) -> np.ndarray:
+    scales = np.where(variants == "A", 0.60, 0.625)
+    return np.round(rng.gamma(shape=4.0, scale=scales, size=variants.size), 2)
 
 
-def add_logging_errors(table):
-    # Append exact copies of some rows to imitate a logging fault
-    repeats = table.sample(COPY_COUNT, random_state=1)
-    return pd.concat([table, repeats], ignore_index=True)
+def generate_frame(cfg: SimulationConfig) -> pd.DataFrame:
+    rng = np.random.default_rng(cfg.master_seed)
+    visit_days, devices, variants = sample_traffic(rng, cfg)
+    conversions = sample_conversions(rng, devices, variants)
+    order_values, refunds = sample_orders_and_refunds(rng, variants, conversions)
+    load_seconds = sample_latency(rng, variants)
+
+    return pd.DataFrame(
+        {
+            "user_id": np.arange(1, cfg.n_visitors + 1, dtype=np.int64),
+            "visit_day": visit_days,
+            "device": devices,
+            "group": variants,
+            "converted": conversions,
+            "order_value_egp": order_values,
+            "refunded": refunds,
+            "page_load_seconds": load_seconds,
+        }
+    )
 
 
-def main():
-    table = add_logging_errors(build_dataset())
-    table.to_csv(TARGET_FILE, index=False)
+def inject_duplicate_logs(df: pd.DataFrame, cfg: SimulationConfig) -> pd.DataFrame:
+    if cfg.duplicate_rows <= 0:
+        return df.copy()
+    n_dups = min(cfg.duplicate_rows, len(df))
+    repeats = df.sample(n=n_dups, random_state=cfg.repeat_seed, replace=False)
+    return pd.concat([df, repeats], ignore_index=True)
 
-    # Quick confirmation of what was written
-    print("Saved", TARGET_FILE.name)
-    print("Shape:", table.shape)
-    print("Duplicated rows:", table.duplicated().sum())
-    print(table.head())
+
+def parse_args() -> SimulationConfig:
+    parser = argparse.ArgumentParser(description="Generate FreshKart A/B checkout CSV.")
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--visitors", type=int, default=30_000)
+    parser.add_argument("--duplicates", type=int, default=150)
+    parser.add_argument("--seed", type=int, default=20261227)
+    parser.add_argument("--repeat-seed", type=int, default=77)
+    args = parser.parse_args()
+    return SimulationConfig(
+        output_file=args.out,
+        n_visitors=args.visitors,
+        duplicate_rows=args.duplicates,
+        master_seed=args.seed,
+        repeat_seed=args.repeat_seed,
+    )
+
+
+def main() -> None:
+    cfg = parse_args()
+    base_df = generate_frame(cfg)
+    final_df = inject_duplicate_logs(base_df, cfg)
+    cfg.output_file.parent.mkdir(parents=True, exist_ok=True)
+    final_df.to_csv(cfg.output_file, index=False)
+
+    print(f"Wrote {cfg.output_file.name} ({final_df.shape[0]} rows, {final_df.shape[1]} cols)")
+    print(f"Duplicate rows: {int(final_df.duplicated().sum())}")
+    print(final_df.head())
 
 
 if __name__ == "__main__":

@@ -1,4 +1,9 @@
-# Imports
+"""Checkout experiment evaluator: integrity checks, inference, peeking audit, and AI claim ledger."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,573 +13,701 @@ import pandas as pd
 from matplotlib.ticker import FuncFormatter
 from scipy import stats
 
-# Settings
-# Paths are resolved from the script's own folder
-ROOT_DIR = Path(__file__).resolve().parent
-INPUT_CSV = ROOT_DIR / "checkout_ab_test.csv"
-CHART_DIR = ROOT_DIR / "charts"
-CHART_DIR.mkdir(exist_ok=True)
+# Constants & styling
+BASE_FOLDER = Path(__file__).resolve().parent
+DATA_FILE = BASE_FOLDER / "checkout_ab_test.csv"
+PLOT_FOLDER = BASE_FOLDER / "figures"
 
-# A fixed seed makes every random step repeatable
-RANDOM_STATE = 42
-generator = np.random.default_rng(RANDOM_STATE)
+RNG_SEED = 20261227
+ALPHA = 0.05
+BONFERRONI_CUTOFF = ALPHA / 3.0
+MIN_LIFT = 0.01
+REF_CONV = 0.10
+PERM_ITERS = 10_000
+MC_RUNS = 4_000
+PEEK_RUNS = 1_000
+WINDOW_DAYS = 14
 
-# Thresholds and planning values from the test plan
-SIG_LEVEL = 0.05
-CORRECTED_LEVEL = SIG_LEVEL / 3     # Bonferroni across order value, refunds and load time
-SMALLEST_GAIN = 0.01
-BASE_RATE = 0.10
-SHUFFLE_COUNT = 10_000
-SIMULATION_COUNT = 4_000            # used for the power and A/A simulations
-PEEK_RUN_COUNT = 1_000              # A/A simulations that check results every day
-TEST_LENGTH = 14
-
-# Chart and table styling
-PALETTE = {"A": "#9aa5b1", "B": "#257de0"}
-INK = "#333333"
+ARM_COLORS = {"A": "#7f8c8d", "B": "#1f6feb"}
+LABEL_INK = "#222222"
 
 pd.set_option("display.width", 140)
 pd.set_option("display.max_columns", 20)
 plt.rcParams["text.parse_math"] = False
-percent_axis = FuncFormatter(lambda value, _: f"{value:.0%}")
-
-
-# Helpers: output
-def print_header(heading):
-    # Banner that separates the parts of the printed report
-    print(f"\n{'=' * 70}\n{heading}\n{'=' * 70}")
-
-
-def export_chart(figure, filename):
-    # Write the figure to disk and free its memory
-    figure.savefig(CHART_DIR / filename, dpi=150, bbox_inches="tight")
-    plt.close(figure)
-    print("saved charts/" + filename)
-
-
-def describe_significance(p_value, level):
-    return f"significant at {level:.4f}" if p_value < level else f"fail to reject at {level:.4f}"
-
-
-# Helpers: statistics
-def required_users_per_arm(rate_one, rate_two, alpha=SIG_LEVEL, power=0.80):
-    # Standard two-proportion sample size, rounded up to whole users
-    z_for_alpha = stats.norm.ppf(1 - alpha / 2)
-    z_for_power = stats.norm.ppf(power)
-    mean_rate = (rate_one + rate_two) / 2
-    size = (z_for_alpha + z_for_power) ** 2 * 2 * mean_rate * (1 - mean_rate) / (rate_two - rate_one) ** 2
-    return int(np.ceil(size))
-
-
-def pooled_ztest(hits_a, total_a, hits_b, total_b):
-    # Under H0 both groups share one rate, so the standard error is pooled
-    rate_a, rate_b = hits_a / total_a, hits_b / total_b
-    combined = (hits_a + hits_b) / (total_a + total_b)
-    std_err = np.sqrt(combined * (1 - combined) * (1 / total_a + 1 / total_b))
-    score = (rate_b - rate_a) / std_err
-    return score, 2 * stats.norm.sf(abs(score))
-
-
-def gap_with_interval(hits_a, total_a, hits_b, total_b):
-    # Returns B minus A with its 95% limits; each group keeps its own variance here
-    rate_a, rate_b = hits_a / total_a, hits_b / total_b
-    std_err = np.sqrt(rate_a * (1 - rate_a) / total_a + rate_b * (1 - rate_b) / total_b)
-    margin = stats.norm.ppf(0.975) * std_err
-    return rate_b - rate_a, rate_b - rate_a - margin, rate_b - rate_a + margin
-
-
-def chisquare_pvalue(hits_a, total_a, hits_b, total_b):
-    grid = [[hits_a, total_a - hits_a], [hits_b, total_b - hits_b]]
-    return stats.chi2_contingency(grid, correction=False)[1]
-
-
-# 1. Data quality
-def load_and_clean():
-    print_header("1. DATA QUALITY")
-    original = pd.read_csv(INPUT_CSV)
-
-    # First look at structure and gaps
-    print("Shape:", original.shape)
-    print("\nDtypes:")
-    print(original.dtypes.to_string())
-    print("\nMissing values per column:")
-    print(original.isna().sum().to_string())
-    copies = original.duplicated().sum()
-    print("\nDuplicated rows:", copies)
-    print("Rows sharing a user_id:", original["user_id"].duplicated().sum())
-
-    # Combinations that should never occur in valid data
-    no_purchase = original["converted"] == 0
-    bad_counts = {
-        "order value on a non-converted user": (no_purchase & (original["order_value_egp"] != 0)).sum(),
-        "refund on a non-converted user": (no_purchase & (original["refunded"] == 1)).sum(),
-        "negative page-load time": (original["page_load_seconds"] < 0).sum(),
-        "converted user with no order value": ((original["converted"] == 1) & (original["order_value_egp"] <= 0)).sum(),
-    }
-    print("\nImpossible values:")
-    for description, total in bad_counts.items():
-        print(f"  {description}: {total}")
-
-    # Keep the first copy of each repeated row
-    cleaned = original.drop_duplicates(keep="first").reset_index(drop=True)
-    print(f"\nDecision: drop the {copies} duplicated rows and keep one copy of each user.")
-    print("Reason: the copies are a logging error; the same user counted twice is not an independent observation.")
-    print("Decision: no impossible values were found, so no other row is changed.")
-    print("Shape after de-duplication:", cleaned.shape, "| unique user_id:", cleaned["user_id"].nunique())
-    assert len(cleaned) == 30_000 and cleaned["user_id"].is_unique
-    return cleaned
-
-
-# 2. Trust checks: sample ratio and device balance
-def check_assignment(data):
-    print_header("2. SAMPLE RATIO MISMATCH AND DEVICE BALANCE")
-
-    # Is the split close enough to 50/50?
-    arm_sizes = data["group"].value_counts().sort_index()
-    ratio_test = stats.chisquare(arm_sizes.to_numpy())
-    print("Users per group:", arm_sizes.to_dict())
-    print(f"SRM chi-square = {ratio_test.statistic:.3f}, p = {ratio_test.pvalue:.4f}")
-    print("Interpretation: the split is consistent with the planned 50/50 assignment, so the assignment looks trustworthy."
-          if ratio_test.pvalue >= 0.01 else
-          "Interpretation: the split differs from 50/50; the analysis should stop until the cause is found.")
-
-    # Do both groups have a similar mix of devices?
-    device_share = pd.crosstab(data["group"], data["device"], normalize="index")
-    device_table = pd.crosstab(data["group"], data["device"])
-    mix_test = stats.chi2_contingency(device_table)
-    print("\nDevice mix by group (share of users):")
-    print(device_share.round(4).to_string())
-    print(f"Balance chi-square = {mix_test.statistic:.3f}, dof = {mix_test.dof}, p = {mix_test.pvalue:.4f}")
-    print("Interpretation: A and B have the same device mix within chance, so device does not bias the comparison."
-          if mix_test.pvalue >= SIG_LEVEL else
-          "Interpretation: the device mix differs between A and B, so device could bias the comparison.")
-
-
-# 3. Descriptive summary
-def describe_groups(data):
-    print_header("3. DESCRIPTIVE SUMMARY")
-    buyers = data[data["converted"] == 1]     # order and refund metrics only apply to purchasers
-    overview = data.groupby("group").agg(users=("user_id", "count"), conversions=("converted", "sum"))
-    overview["conversion_rate"] = (overview["conversions"] / overview["users"]).round(4)
-    basket_stats = buyers.groupby("group")["order_value_egp"].agg(["mean", "median", "std", "skew"]).round(2)
-    print(overview.join(basket_stats.add_prefix("order_")).to_string())
-    print("\nPage-load time (seconds) by group:")
-    print(data.groupby("group")["page_load_seconds"].describe().round(3).to_string())
-
-    # Headline counts that later sections reuse
-    bought = overview["conversions"]
-    visitors = overview["users"]
-    totals = SimpleNamespace(hits_a=bought["A"], size_a=visitors["A"],
-                             hits_b=bought["B"], size_b=visitors["B"])
-    totals.rate_a = totals.hits_a / totals.size_a
-    totals.rate_b = totals.hits_b / totals.size_b
-    return buyers, basket_stats, totals
-
-
-def plot_conversion(totals):
-    # Bar chart of purchase rate with 95% error bars
-    figure, axis = plt.subplots(figsize=(8, 5))
-    rates = [totals.rate_a, totals.rate_b]
-    limits = [gap_with_interval(0, 1, hits, size)[1:]     # a zero baseline gives one group's interval
-              for hits, size in [(totals.hits_a, totals.size_a), (totals.hits_b, totals.size_b)]]
-    whiskers = np.array([[rate - low, high - rate] for rate, (low, high) in zip(rates, limits)]).T
-    columns = axis.bar(["A: three-step", "B: one-page"], rates, yerr=whiskers, capsize=8,
-                       color=[PALETTE["A"], PALETTE["B"]], width=0.55)
-    axis.bar_label(columns, labels=[f"{totals.rate_a:.2%}\n(n = {totals.size_a:,})",
-                                    f"{totals.rate_b:.2%}\n(n = {totals.size_b:,})"], padding=14)
-    axis.set_ylim(0, 0.16)
-    axis.yaxis.set_major_formatter(percent_axis)
-    axis.set_xlabel("Checkout version")
-    axis.set_ylabel("Purchase conversion (% of users)")
-    axis.set_title(f"B converts {(totals.rate_b - totals.rate_a) * 100:.2f} percentage points more than A\n"
-                   "(95% confidence intervals, day 14, PRE-PLANNED)")
-    export_chart(figure, "chart1_purchase_rate_per_group.png")
-
-
-def plot_order_values(buyers, basket_stats):
-    # Side-by-side histograms; the extreme top tail is left off for readability
-    figure, panels = plt.subplots(1, 2, figsize=(13, 4.5), sharey=True)
-    edges = np.linspace(0, buyers["order_value_egp"].quantile(0.995), 50)
-    for axis, arm in zip(panels, ["A", "B"]):
-        amounts = buyers.loc[buyers["group"] == arm, "order_value_egp"]
-        axis.hist(amounts, bins=edges, color=PALETTE[arm])
-        axis.axvline(amounts.median(), color=INK, linestyle="--",
-                     label=f"median {basket_stats.loc[arm, 'median']:.2f} EGP")
-        axis.set_title(f"Group {arm} (n = {len(amounts):,} converters)")
-        axis.set_xlabel("Order value (EGP)")
-        axis.legend(frameon=False)
-    panels[0].set_ylabel("Number of orders")
-    figure.suptitle("Order values are right-skewed with a similar shape in A and B "
-                    f"(top 0.5% beyond {edges[-1]:,.0f} EGP not drawn)", fontsize=13)
-    figure.tight_layout()
-    export_chart(figure, "chart2_basket_value_spread.png")
-
-
-# 4. Primary metric: conversion, three methods
-def analyse_conversion(data, totals):
-    print_header("4. PRIMARY METRIC: CONVERSION")
-    hits_a, size_a, hits_b, size_b = totals.hits_a, totals.size_a, totals.hits_b, totals.size_b
-    print(f"A: {hits_a} / {size_a} = {totals.rate_a:.4%} | B: {hits_b} / {size_b} = {totals.rate_b:.4%}")
-
-    # Method 1: z-test worked out by hand
-    combined = (hits_a + hits_b) / (size_a + size_b)
-    combined_err = np.sqrt(combined * (1 - combined) * (1 / size_a + 1 / size_b))
-    z_score, z_pvalue = pooled_ztest(hits_a, size_a, hits_b, size_b)
-    print(f"Pooled proportion {combined:.5f} | pooled SE {combined_err:.5f} | z = {z_score:.4f} | two-sided p = {z_pvalue:.4f}")
-
-    # Method 2: chi-square, which should equal z squared
-    grid = [[hits_a, size_a - hits_a], [hits_b, size_b - hits_b]]
-    chi_value, chi_pvalue, _, _ = stats.chi2_contingency(grid, correction=False)
-    print(f"Chi-square (correction=False) = {chi_value:.4f} | z squared = {z_score ** 2:.4f} | p = {chi_pvalue:.4f}")
-    assert np.isclose(chi_value, z_score ** 2)
-
-    # Method 3: permutation test
-    flags = data["converted"].to_numpy()
-    in_new = (data["group"] == "B").to_numpy()
-    actual_gap = flags[in_new].mean() - flags[~in_new].mean()
-    fake_gaps = np.empty(SHUFFLE_COUNT)
-    for step in range(SHUFFLE_COUNT):
-        mixed = generator.permutation(flags)      # reassign outcomes at random; arm sizes stay fixed
-        fake_gaps[step] = mixed[in_new].mean() - mixed[~in_new].mean()
-    shuffle_pvalue = np.mean(np.abs(fake_gaps) >= abs(actual_gap))
-    print(f"Permutation test: {SHUFFLE_COUNT} shuffles, observed difference {actual_gap:.5f}, p = {shuffle_pvalue:.4f}")
-
-    # All three results side by side
-    comparison = pd.DataFrame({
-        "method": ["hand-built z-test", "chi-square 2x2 (correction=False)", f"permutation ({SHUFFLE_COUNT} shuffles)"],
-        "statistic": [round(z_score, 4), round(chi_value, 4), round(actual_gap, 5)],
-        "p_value": [round(z_pvalue, 4), round(chi_pvalue, 4), round(shuffle_pvalue, 4)],
-    })
-    comparison["decision_at_0.05"] = np.where(comparison["p_value"] < SIG_LEVEL, "reject H0", "fail to reject H0")
-    print("\n" + comparison.to_string(index=False))
-
-    # Effect size, absolute and relative
-    gap, low, high = gap_with_interval(hits_a, size_a, hits_b, size_b)
-    uplift, uplift_low, uplift_high = gap / totals.rate_a, low / totals.rate_a, high / totals.rate_a
-    print(f"\nAbsolute difference B - A: {gap * 100:.2f} pp, 95% CI [{low * 100:.2f}, {high * 100:.2f}] pp "
-          f"| includes zero: {low <= 0 <= high}")
-    print(f"Relative lift of B over A: {uplift:.2%}, 95% CI [{uplift_low:.2%}, {uplift_high:.2%}] "
-          f"| includes zero: {uplift_low <= 0 <= uplift_high}")
-    print(f"In words: the true gain could be as small as {low * 100:.2f} pp or as large as {high * 100:.2f} pp; "
-          f"the planned MDE of {SMALLEST_GAIN * 100:.0f} pp is {'inside' if low <= SMALLEST_GAIN <= high else 'outside'} the interval.")
-
-    return SimpleNamespace(z=z_score, z_p=z_pvalue, chi_p=chi_pvalue, shuffle_p=shuffle_pvalue,
-                           gap=gap, low=low, high=high, uplift=uplift)
-
-
-# 5. Secondary metric and guardrails (Bonferroni family)
-def analyse_secondary(data, buyers, basket_stats):
-    print_header(f"5. SECONDARY METRIC AND GUARDRAILS (family alpha = {SIG_LEVEL} / 3 = {CORRECTED_LEVEL:.4f})")
-
-    # Average order value among purchasers
-    basket_a = buyers.loc[buyers["group"] == "A", "order_value_egp"].to_numpy()
-    basket_b = buyers.loc[buyers["group"] == "B", "order_value_egp"].to_numpy()
-    basket_test = stats.ttest_ind(basket_b, basket_a, equal_var=False)
-    basket_ci = basket_test.confidence_interval(confidence_level=0.95)
-    print(f"Average order value: A {basket_a.mean():.2f} EGP (n = {len(basket_a)}) | B {basket_b.mean():.2f} EGP "
-          f"(n = {len(basket_b)})")
-    print(f"  Welch t = {basket_test.statistic:.3f}, p = {basket_test.pvalue:.4f}, difference B - A = "
-          f"{basket_b.mean() - basket_a.mean():.2f} EGP, 95% CI [{basket_ci.low:.2f}, {basket_ci.high:.2f}] | "
-          f"{describe_significance(basket_test.pvalue, CORRECTED_LEVEL)}")
-
-    # Bootstrap intervals for the medians
-    for arm, amounts in [("A", basket_a), ("B", basket_b)]:
-        resampled = stats.bootstrap((amounts,), np.median, n_resamples=10_000, confidence_level=0.95,
-                                    method="percentile", rng=np.random.default_rng(RANDOM_STATE))
-        print(f"  median order value {arm}: {basket_stats.loc[arm, 'median']:.2f} EGP, 95% bootstrap CI "
-              f"[{resampled.confidence_interval.low:.2f}, {resampled.confidence_interval.high:.2f}]")
-
-    # Guardrail 1: refunds
-    returns_a, returns_b = buyers.groupby("group")["refunded"].sum()[["A", "B"]]
-    orders_a, orders_b = len(basket_a), len(basket_b)
-    return_z, return_p = pooled_ztest(returns_a, orders_a, returns_b, orders_b)
-    return_gap, return_low, return_high = gap_with_interval(returns_a, orders_a, returns_b, orders_b)
-    returns_failed = return_p < CORRECTED_LEVEL and return_gap > 0     # only a worse result counts
-    print(f"\nRefund rate among converters: A {returns_a}/{orders_a} = {returns_a / orders_a:.2%} | "
-          f"B {returns_b}/{orders_b} = {returns_b / orders_b:.2%}")
-    print(f"  z = {return_z:.3f}, p = {return_p:.4f}, difference B - A = {return_gap * 100:.2f} pp, 95% CI "
-          f"[{return_low * 100:.2f}, {return_high * 100:.2f}] pp | {describe_significance(return_p, CORRECTED_LEVEL)} | breached: {returns_failed}")
-
-    # Guardrail 2: page speed
-    speed_a = data.loc[data["group"] == "A", "page_load_seconds"].to_numpy()
-    speed_b = data.loc[data["group"] == "B", "page_load_seconds"].to_numpy()
-    speed_test = stats.ttest_ind(speed_b, speed_a, equal_var=False)
-    speed_ci = speed_test.confidence_interval(confidence_level=0.95)
-    speed_gap = speed_b.mean() - speed_a.mean()
-    speed_failed = speed_test.pvalue < CORRECTED_LEVEL and speed_gap > 0
-    print(f"\nPage-load time: A {speed_a.mean():.3f} s (n = {len(speed_a)}) | B {speed_b.mean():.3f} s (n = {len(speed_b)})")
-    print(f"  Welch t = {speed_test.statistic:.3f}, p = {speed_test.pvalue:.3g}, difference B - A = {speed_gap:.3f} s, "
-          f"95% CI [{speed_ci.low:.3f}, {speed_ci.high:.3f}] s ({speed_gap / speed_a.mean():.1%} slower) | "
-          f"{describe_significance(speed_test.pvalue, CORRECTED_LEVEL)} | breached: {speed_failed}")
-
-    return SimpleNamespace(basket_a=basket_a, basket_b=basket_b, basket_test=basket_test,
-                           returns_a=returns_a, returns_b=returns_b, orders_a=orders_a, orders_b=orders_b,
-                           return_z=return_z, return_p=return_p, return_low=return_low, return_high=return_high,
-                           returns_failed=returns_failed, speed_a=speed_a, speed_b=speed_b,
-                           speed_test=speed_test, speed_gap=speed_gap, speed_failed=speed_failed)
-
-
-def plot_page_speed(guard):
-    # Outline histograms so the two groups can overlap
-    figure, axis = plt.subplots(figsize=(9, 4.8))
-    edges = np.linspace(0, np.quantile(np.concatenate([guard.speed_a, guard.speed_b]), 0.995), 60)
-    for arm, seconds in [("A", guard.speed_a), ("B", guard.speed_b)]:
-        axis.hist(seconds, bins=edges, histtype="step", linewidth=2, color=PALETTE[arm],
-                  label=f"{arm}: mean {seconds.mean():.3f} s (n = {len(seconds):,})")
-    axis.set_xlabel("Page-load time (seconds)")
-    axis.set_ylabel("Number of users")
-    axis.set_title(f"B loads {guard.speed_gap:.3f} s slower on average: the page-load guardrail is "
-                   f"{'breached' if guard.speed_failed else 'not breached'} (alpha {CORRECTED_LEVEL:.4f})")
-    axis.legend(frameon=False)
-    export_chart(figure, "chart5_load_time_per_group.png")
-
-
-# 6. Power and false positive audit
-def simulate_reject_rate(true_a, true_b, size, repeats):
-    # Share of simulated experiments that come out significant
-    wins = 0
-    for _ in range(repeats):
-        hits_a, hits_b = generator.binomial(size, true_a), generator.binomial(size, true_b)
-        wins += chisquare_pvalue(hits_a, size, hits_b, size) < SIG_LEVEL
-    return wins / repeats
-
-
-def audit_power(data, totals):
-    print_header("6. POWER AND FALSE POSITIVE AUDIT")
-    planned_size = required_users_per_arm(BASE_RATE, BASE_RATE + SMALLEST_GAIN)
-
-    # Show the unrounded sample size and the run length
-    z_total = stats.norm.ppf(1 - SIG_LEVEL / 2) + stats.norm.ppf(0.80)
-    middle_rate = BASE_RATE + SMALLEST_GAIN / 2
-    print(f"Sample size before rounding up: {z_total ** 2 * 2 * middle_rate * (1 - middle_rate) / SMALLEST_GAIN ** 2:.2f}")
-    daily_traffic = len(data) / TEST_LENGTH
-    required_days = 2 * planned_size / daily_traffic
-    print(f"Duration: {2 * planned_size} users / {daily_traffic:.1f} per day = {required_days:.1f} days -> "
-          f"{int(np.ceil(required_days / 7))} weeks ({int(np.ceil(required_days / 7)) * 7} days)")
-    print(f"Planned users per group: {planned_size} | check: halving the MDE needs "
-          f"{required_users_per_arm(BASE_RATE, BASE_RATE + SMALLEST_GAIN / 2)} ({required_users_per_arm(BASE_RATE, BASE_RATE + SMALLEST_GAIN / 2) / planned_size:.2f} times)")
-
-    # Simulate with and without a real effect
-    hit_rate = simulate_reject_rate(BASE_RATE, BASE_RATE + SMALLEST_GAIN, planned_size, SIMULATION_COUNT)
-    false_alarm = simulate_reject_rate(BASE_RATE, BASE_RATE, planned_size, SIMULATION_COUNT)
-    print(f"Simulated power ({SIMULATION_COUNT} runs, 10% vs 11%, n = {planned_size} per group): {hit_rate:.3f} (target 0.80)")
-    print(f"Simulated A/A false positive rate ({SIMULATION_COUNT} runs, 10% vs 10%): {false_alarm:.3f} (target 0.05)")
-    print(f"In words: power {hit_rate:.3f} is close to the planned 0.80 and the A/A rate {false_alarm:.3f} is close to 0.05, "
-          "so the test and its code behave as planned. With about "
-          f"{min(totals.size_a, totals.size_b):,} users per group the real experiment has close to 80% power for a 1 pp gain, so a "
-          "non-significant result would still leave a one-in-five chance of missing a real gain of that size.")
-
-
-# 7. Peeking audit
-def audit_peeking(data):
-    print_header("7. PEEKING AUDIT")
-
-    # P-value as it would have looked at the end of each day
-    records = []
-    for day in range(1, TEST_LENGTH + 1):
-        so_far = data[data["visit_day"] <= day]
-        tally = so_far.groupby("group")["converted"].agg(["sum", "count"])
-        records.append({"day": day, "users": len(so_far),
-                        "p_value": chisquare_pvalue(tally.loc["A", "sum"], tally.loc["A", "count"],
-                                                    tally.loc["B", "sum"], tally.loc["B", "count"])})
-    timeline = pd.DataFrame(records)
-    print(timeline.round(4).to_string(index=False))
-    dip_days = timeline.loc[timeline["p_value"] < SIG_LEVEL, "day"].tolist()
-    print("Days with p below 0.05:", dip_days or "none")
-
-    # Plot the running p-value
-    figure, axis = plt.subplots(figsize=(10, 5))
-    axis.plot(timeline["day"], timeline["p_value"], marker="o", color=PALETTE["B"], linewidth=2)
-    axis.axhline(SIG_LEVEL, color="#c0392b", linestyle="--", label="alpha = 0.05")
-    for day in dip_days:
-        axis.annotate(f"day {day}", (day, timeline.loc[timeline["day"] == day, "p_value"].iloc[0]),
-                      textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8)
-    axis.set_xticks(range(1, TEST_LENGTH + 1))
-    axis.set_ylim(0, min(1, timeline["p_value"].max() + 0.1))
-    axis.set_xlabel("Day of the test (users who visited up to that day)")
-    axis.set_ylabel("Cumulative chi-square p-value")
-    headline = f"p fell below 0.05 as early as day {dip_days[0]}" if dip_days else "p never fell below 0.05"
-    axis.set_title(f"{headline}, but only the planned day-14 look counts (p = {timeline['p_value'].iloc[-1]:.4f})")
-    axis.legend(frameon=False)
-    export_chart(figure, "chart3_running_pvalue.png")
-
-    # How often does daily checking declare a winner when there is none?
-    per_arm_daily = len(data) // TEST_LENGTH // 2       # close to the real traffic per group
-    wrong_calls = 0
-    for _ in range(PEEK_RUN_COUNT):
-        hits_a = np.cumsum(generator.binomial(per_arm_daily, BASE_RATE, TEST_LENGTH))
-        hits_b = np.cumsum(generator.binomial(per_arm_daily, BASE_RATE, TEST_LENGTH))
-        sizes = per_arm_daily * np.arange(1, TEST_LENGTH + 1)
-        wrong_calls += any(chisquare_pvalue(hits_a[i], sizes[i], hits_b[i], sizes[i]) < SIG_LEVEL
-                           for i in range(TEST_LENGTH))
-    wrong_rate = wrong_calls / PEEK_RUN_COUNT
-    print(f"\nA/A with 14 daily looks ({PEEK_RUN_COUNT} runs, {per_arm_daily} users per group per day, stop at the first "
-          f"p < 0.05): false positive rate {wrong_rate:.3f}, against 0.05 with one look on day 14")
-
-
-# 8. Exploratory segments: device
-def explore_devices(data):
-    print_header("8. EXPLORATORY SEGMENTS: DEVICE")
-    records = []
-    for device in ["mobile", "desktop"]:
-        subset = data[data["device"] == device]
-        tally = subset.groupby("group")["converted"].agg(["sum", "count"])
-        gap, low, high = gap_with_interval(tally.loc["A", "sum"], tally.loc["A", "count"],
-                                           tally.loc["B", "sum"], tally.loc["B", "count"])
-        records.append({"device": device, "users_A": tally.loc["A", "count"], "users_B": tally.loc["B", "count"],
-                        "conv_A": tally.loc["A", "sum"] / tally.loc["A", "count"],
-                        "conv_B": tally.loc["B", "sum"] / tally.loc["B", "count"],
-                        "diff_pp": gap * 100, "ci_low_pp": low * 100, "ci_high_pp": high * 100})
-    by_device = pd.DataFrame(records)
-    print(by_device.round(4).to_string(index=False))
-    for item in by_device.itertuples():
-        print(f"EXPLORATORY: on {item.device}, B converts {item.conv_B:.2%} (n = {item.users_B}) vs A {item.conv_A:.2%} "
-              f"(n = {item.users_A}), a difference of {item.diff_pp:.2f} pp with 95% CI [{item.ci_low_pp:.2f}, {item.ci_high_pp:.2f}] pp "
-              f"({'includes' if item.ci_low_pp <= 0 <= item.ci_high_pp else 'excludes'} zero).")
-    print("EXPLORATORY: device was not in the plan, so these results cannot change the launch decision.")
-
-    # Grouped bars per device
-    figure, axis = plt.subplots(figsize=(9, 5))
-    positions = np.arange(len(by_device))
-    for shift, arm in [(-0.2, "A"), (0.2, "B")]:
-        rates = by_device[f"conv_{arm}"].to_numpy()
-        sizes = by_device[f"users_{arm}"].to_numpy()
-        margin = 1.96 * np.sqrt(rates * (1 - rates) / sizes)
-        columns = axis.bar(positions + shift, rates, width=0.38, yerr=margin, capsize=6,
-                           color=PALETTE[arm], label=f"Group {arm}")
-        axis.bar_label(columns, labels=[f"{r:.1%}\nn = {k:,}" for r, k in zip(rates, sizes)], padding=10, fontsize=9)
-    axis.set_xticks(positions, by_device["device"].str.capitalize())
-    axis.set_ylim(0, 0.18)
-    axis.yaxis.set_major_formatter(percent_axis)
-    axis.set_xlabel("Device")
-    axis.set_ylabel("Purchase conversion (% of users)")
-    indexed = by_device.set_index("device")
-    phone, computer = indexed.loc["mobile"], indexed.loc["desktop"]
-    axis.set_title(f"EXPLORATORY: B's gain is clearer on mobile ({phone['diff_pp']:+.2f} pp) than on desktop "
-                   f"({computer['diff_pp']:+.2f} pp)\nnot planned, not used for the decision")
-    axis.legend(frameon=False)
-    export_chart(figure, "chart4_rate_by_device.png")
-
-
-# 9. Decision rule and business translation
-def apply_decision(totals, main, guard):
-    print_header("9. DECISION RULE (from AB_PLAN.md) AND BUSINESS TRANSLATION")
-    clear_result = main.z_p < SIG_LEVEL and not (main.low <= 0 <= main.high)
-    failed = [name for name, flag in [("refund rate", guard.returns_failed),
-                                      ("page-load time", guard.speed_failed)] if flag]
-
-    # Rules are checked in the planned order; the first match wins
-    if failed:
-        verdict, reason = "Do not launch", f"rule 1: guardrail breached ({', '.join(failed)})"
-    elif clear_result and main.low > 0:
-        verdict, reason = "Launch", "rule 2: significant gain, CI above 0, no guardrail breached"
-    elif clear_result and main.high < 0:
-        verdict, reason = "Do not launch", "rule 3: B converts significantly worse"
-    elif main.high < SMALLEST_GAIN:
-        verdict, reason = "Do not launch", "rule 4: not significant and the CI rules out the MDE"
-    else:
-        verdict, reason = "Extend the test", "rule 5: not significant, a gain of the MDE is still possible"
-    print("Primary: p =", round(main.z_p, 4), "| CI [", round(main.low * 100, 2), ",", round(main.high * 100, 2), "] pp")
-    print("Guardrails breached:", failed or "none")
-    print("DECISION:", verdict, "|", reason)
-
-    # Translate the effect into orders and revenue
-    traffic = 100_000
-    added_orders = main.gap * traffic
-    print(f"\nExtra orders per {traffic:,} visitors: {added_orders:.0f} "
-          f"(95% CI {main.low * traffic:.0f} to {main.high * traffic:.0f})")
-    value_a = totals.rate_a * guard.basket_a.mean()
-    value_b = totals.rate_b * guard.basket_b.mean()
-    print(f"Revenue per visitor (descriptive): A {value_a:.2f} EGP | B {value_b:.2f} EGP | "
-          f"difference {value_b - value_a:.2f} EGP ({value_b / value_a - 1:.1%}), about "
-          f"{(value_b - value_a) * traffic:,.0f} EGP per {traffic:,} visitors")
-    print(f"Average order value difference B - A: {guard.basket_b.mean() - guard.basket_a.mean():.2f} EGP "
-          f"({describe_significance(guard.basket_test.pvalue, CORRECTED_LEVEL)}), so the revenue picture follows the extra orders, not bigger baskets.")
-
-    return SimpleNamespace(verdict=verdict, reason=reason, value_a=value_a, value_b=value_b)
-
-
-# 10. AI verification: prompt with aggregated numbers only
-def show_ai_prompt(totals, guard):
-    print_header("10. AI PROMPT (aggregated numbers only, no rows)")
-    speed_a, speed_b = guard.speed_a, guard.speed_b
-    message = (
-        "We ran a 14-day A/B test of a grocery app checkout. Users were randomly assigned.\n"
-        f"Group A (current three-step checkout): {totals.size_a:,} users, {totals.hits_a:,} purchases.\n"
-        f"Group B (new one-page checkout): {totals.size_b:,} users, {totals.hits_b:,} purchases.\n"
-        f"Refunds among purchasers: A {guard.returns_a} of {guard.orders_a:,}, B {guard.returns_b} of {guard.orders_b:,}.\n"
-        f"Page-load time in seconds: A mean {speed_a.mean():.3f}, standard deviation {speed_a.std(ddof=1):.3f}, "
-        f"n = {len(speed_a):,}; B mean {speed_b.mean():.3f}, standard deviation {speed_b.std(ddof=1):.3f}, n = {len(speed_b):,}.\n"
-        "What is your conclusion about this test? Show the tests and the Python code you would use, "
-        "and tell us whether we should launch B."
+AXIS_PCT = FuncFormatter(lambda v, _: f"{v:.0%}")
+
+FIGURE_FILES = {
+    "conversion": "variant_conversion_ci.png",
+    "orders": "order_value_distributions.png",
+    "latency": "latency_profiles.png",
+    "pvalue": "cumulative_pvalue_curve.png",
+    "devices": "device_split_conversion.png",
+}
+
+
+@dataclass(frozen=True)
+class IOConfig:
+    dataset_path: Path
+    output_dir: Path
+
+
+# Output helpers
+def section_banner(title: str) -> None:
+    line = "-" * 70
+    print(f"\n{line}\n{title}\n{line}")
+
+
+def write_png(fig: plt.Figure, out_dir: Path, name: str) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_dir / name, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"wrote figures/{name}")
+
+
+def format_decision(p_val: float, cutoff: float) -> str:
+    return f"reject H0 at {cutoff:.4f}" if p_val < cutoff else f"retain H0 at {cutoff:.4f}"
+
+
+def style_axes(ax: plt.Axes, grid_axis: str = "y") -> None:
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.grid(axis=grid_axis, linestyle=":", alpha=0.45)
+    ax.set_axisbelow(True)
+
+
+# Statistical formulas
+def estimate_arm_size(p_base: float, p_variant: float, alpha: float = ALPHA, power: float = 0.80) -> int:
+    z_crit = stats.norm.ppf(1.0 - alpha / 2.0)
+    z_pow = stats.norm.ppf(power)
+    p_avg = 0.5 * (p_base + p_variant)
+    numerator = (z_crit + z_pow) ** 2 * 2.0 * p_avg * (1.0 - p_avg)
+    return int(np.ceil(numerator / ((p_variant - p_base) ** 2)))
+
+
+def pooled_prop_z(c_a: int, n_a: int, c_b: int, n_b: int) -> tuple[float, float]:
+    r_a, r_b = c_a / n_a, c_b / n_b
+    p_bar = (c_a + c_b) / (n_a + n_b)
+    se = np.sqrt(p_bar * (1.0 - p_bar) * (1.0 / n_a + 1.0 / n_b))
+    z = (r_b - r_a) / se
+    return float(z), float(2.0 * stats.norm.sf(abs(z)))
+
+
+def unpooled_diff_ci(c_a: int, n_a: int, c_b: int, n_b: int) -> tuple[float, float, float]:
+    r_a, r_b = c_a / n_a, c_b / n_b
+    se = np.sqrt(r_a * (1.0 - r_a) / n_a + r_b * (1.0 - r_b) / n_b)
+    diff = r_b - r_a
+    pad = stats.norm.ppf(0.975) * se
+    return float(diff), float(diff - pad), float(diff + pad)
+
+
+def single_prop_wald_ci(hits: int, n: int) -> tuple[float, float]:
+    rate = hits / n
+    pad = stats.norm.ppf(0.975) * np.sqrt(rate * (1.0 - rate) / n)
+    return float(max(0.0, rate - pad)), float(min(1.0, rate + pad))
+
+
+def contingency_p(c_a: int, n_a: int, c_b: int, n_b: int) -> float:
+    mat = [[c_a, n_a - c_a], [c_b, n_b - c_b]]
+    return float(stats.chi2_contingency(mat, correction=False)[1])
+
+
+# Visual builders
+def draw_conversion_plot(stats_obj, out_dir: Path) -> None:
+    fig, ax = plt.subplots(figsize=(8, 5))
+    rates = [stats_obj.rate_a, stats_obj.rate_b]
+    bounds = [
+        single_prop_wald_ci(stats_obj.hits_a, stats_obj.size_a),
+        single_prop_wald_ci(stats_obj.hits_b, stats_obj.size_b),
+    ]
+    err = np.array([[r - lo, hi - r] for r, (lo, hi) in zip(rates, bounds)]).T
+    bars = ax.bar(
+        ["A: multi-step", "B: single-page"],
+        rates,
+        yerr=err,
+        capsize=8,
+        color=[ARM_COLORS["A"], ARM_COLORS["B"]],
+        width=0.55,
     )
-    print(message)
+    ax.bar_label(
+        bars,
+        labels=[
+            f"{stats_obj.rate_a:.2%}\n(n = {stats_obj.size_a:,})",
+            f"{stats_obj.rate_b:.2%}\n(n = {stats_obj.size_b:,})",
+        ],
+        padding=14,
+    )
+    ax.set_ylim(0, 0.16)
+    ax.yaxis.set_major_formatter(AXIS_PCT)
+    ax.set_xlabel("Checkout variant")
+    ax.set_ylabel("Conversion share")
+    ax.set_title(
+        f"B lift over A: {(stats_obj.rate_b - stats_obj.rate_a) * 100:.2f} pp\n"
+        "(95% Wald intervals, day 14, pre-registered)"
+    )
+    style_axes(ax)
+    write_png(fig, out_dir, FIGURE_FILES["conversion"])
 
 
-# 11. AI verification: recompute every claim in the answer
-def verify_ai_claims(totals, main, guard, outcome):
-    print_header("11. AI CLAIMS CHECKED AGAINST OUR OWN RECOMPUTATION")
-    speed_a, speed_b = guard.speed_a, guard.speed_b
-    from_summary = stats.ttest_ind_from_stats(speed_b.mean(), speed_b.std(ddof=1), len(speed_b),
-                                              speed_a.mean(), speed_a.std(ddof=1), len(speed_a), equal_var=False)
-    revenue_shift = outcome.value_b / outcome.value_a - 1
+def draw_order_histograms(buyers: pd.DataFrame, order_tbl: pd.DataFrame, out_dir: Path) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4.5), sharey=True)
+    bins = np.linspace(0, buyers["order_value_egp"].quantile(0.995), 50)
+    for ax, arm in zip(axes, ["A", "B"]):
+        vals = buyers.loc[buyers["group"] == arm, "order_value_egp"]
+        ax.hist(vals, bins=bins, color=ARM_COLORS[arm], alpha=0.9)
+        ax.axvline(
+            vals.median(),
+            color=LABEL_INK,
+            linestyle="--",
+            label=f"median {order_tbl.loc[arm, 'median']:.2f} EGP",
+        )
+        ax.set_title(f"Arm {arm} (n = {len(vals):,} buyers)")
+        ax.set_xlabel("Basket value (EGP)")
+        ax.legend(frameon=False)
+        style_axes(ax)
+    axes[0].set_ylabel("Order count")
+    fig.suptitle(
+        f"Basket skew across variants (truncated above {bins[-1]:,.0f} EGP)",
+        fontsize=13,
+    )
+    fig.tight_layout()
+    write_png(fig, out_dir, FIGURE_FILES["orders"])
 
-    ledger = pd.DataFrame([
-        {"claim": "Conversion A 9.93%, B 10.85%", "recomputed": f"A {totals.rate_a:.2%}, B {totals.rate_b:.2%}",
-         "method": "conversions / users (section 4)", "verdict": "Accepted"},
-        {"claim": "+0.92 pp, relative lift about 9.2%", "recomputed": f"{main.gap * 100:.2f} pp, lift {main.uplift:.2%}",
-         "method": "difference and difference / rate A (section 4)", "verdict": "Accepted"},
-        {"claim": "z about 2.60, p about 0.009, significant at 5%",
-         "recomputed": f"z = {main.z:.4f}, p = {main.z_p:.4f}; chi-square p = {main.chi_p:.4f}; permutation p = {main.shuffle_p:.4f}",
-         "method": "hand z-test, chi-square, 10,000-shuffle permutation (section 4)", "verdict": "Accepted"},
-        {"claim": "95% CI about 0.23 to 1.61 pp", "recomputed": f"[{main.low * 100:.2f}, {main.high * 100:.2f}] pp",
-         "method": "unpooled standard error (section 4)", "verdict": "Accepted"},
-        {"claim": "Refunds 5.79% vs 5.88%, z about 0.11, p about 0.91",
-         "recomputed": f"{guard.returns_a / guard.orders_a:.2%} vs {guard.returns_b / guard.orders_b:.2%}, z = {guard.return_z:.3f}, p = {guard.return_p:.4f}",
-         "method": "two-proportion z-test among converters (section 5)", "verdict": "Accepted"},
-        {"claim": "Refunds are not affected / unchanged",
-         "recomputed": f"fail to reject at {CORRECTED_LEVEL:.4f}; 95% CI [{guard.return_low * 100:.2f}, {guard.return_high * 100:.2f}] pp",
-         "method": "difference CI (section 5)", "verdict": "Corrected"},
-        {"claim": "B 0.11 s (4.6%) slower, t about 7.7, p < 0.001",
-         "recomputed": f"{guard.speed_gap:.3f} s ({guard.speed_gap / speed_a.mean():.1%}), t = {guard.speed_test.statistic:.3f}, "
-                       f"p = {guard.speed_test.pvalue:.3g}; from summary stats t = {from_summary.statistic:.3f}",
-         "method": "Welch t-test on raw data and from summary statistics (section 5)", "verdict": "Accepted"},
-        {"claim": "The slower page load is negligible and unlikely to matter",
-         "recomputed": f"significant at the family alpha {CORRECTED_LEVEL:.4f}: guardrail breached = {guard.speed_failed}",
-         "method": "pre-written guardrail rule (AB_PLAN.md)", "verdict": "Rejected"},
-        {"claim": "Launch the one-page checkout", "recomputed": f"{outcome.verdict} ({outcome.reason})",
-         "method": "pre-written decision rule (section 9)", "verdict": "Rejected"},
-        {"claim": "Roughly 9% more revenue if order value stays the same",
-         "recomputed": f"order value B - A = {guard.basket_b.mean() - guard.basket_a.mean():.2f} EGP (p = {guard.basket_test.pvalue:.4f}); "
-                       f"revenue per visitor {revenue_shift:+.1%} (descriptive)",
-         "method": "Welch t-test on order value and revenue per visitor (sections 5 and 9)", "verdict": "Corrected"},
-    ])
+
+def draw_latency_histograms(guard_res, out_dir: Path) -> None:
+    fig, ax = plt.subplots(figsize=(9, 4.8))
+    upper = np.quantile(np.concatenate([guard_res.speed_a, guard_res.speed_b]), 0.995)
+    bins = np.linspace(0, upper, 60)
+    for arm, vals in [("A", guard_res.speed_a), ("B", guard_res.speed_b)]:
+        ax.hist(
+            vals,
+            bins=bins,
+            histtype="step",
+            linewidth=2,
+            color=ARM_COLORS[arm],
+            label=f"{arm}: mean {vals.mean():.3f} s (n = {len(vals):,})",
+        )
+    ax.set_xlabel("Load duration (s)")
+    ax.set_ylabel("Sessions")
+    status = "breached" if guard_res.speed_failed else "within limit"
+    ax.set_title(
+        f"Latency delta B - A: {guard_res.speed_gap:.3f} s ({status}, alpha={BONFERRONI_CUTOFF:.4f})"
+    )
+    ax.legend(frameon=False)
+    style_axes(ax)
+    write_png(fig, out_dir, FIGURE_FILES["latency"])
+
+
+def draw_pvalue_trajectory(timeline: pd.DataFrame, hits: list[int], out_dir: Path) -> None:
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.plot(timeline["day"], timeline["p_value"], marker="o", color=ARM_COLORS["B"], linewidth=2)
+    ax.axhline(ALPHA, color="#c0392b", linestyle="--", label="alpha = 0.05")
+    for d in hits:
+        y_val = timeline.loc[timeline["day"] == d, "p_value"].iloc[0]
+        ax.annotate(f"d{d}", (d, y_val), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8)
+    ax.set_xticks(range(1, WINDOW_DAYS + 1))
+    ax.set_ylim(0, min(1.0, float(timeline["p_value"].max()) + 0.1))
+    ax.set_xlabel("Elapsed day")
+    ax.set_ylabel("Cumulative chi-square p")
+    prefix = f"Sub-0.05 dip at day {hits[0]}" if hits else "No sub-0.05 dip"
+    terminal_p = timeline["p_value"].iloc[-1]
+    ax.set_title(f"{prefix} | Day-14 terminal p = {terminal_p:.4f}")
+    ax.legend(frameon=False)
+    style_axes(ax)
+    write_png(fig, out_dir, FIGURE_FILES["pvalue"])
+
+
+def draw_device_bars(seg_df: pd.DataFrame, out_dir: Path) -> None:
+    fig, ax = plt.subplots(figsize=(9, 5))
+    pos = np.arange(len(seg_df))
+    for offset, arm in [(-0.2, "A"), (0.2, "B")]:
+        rates = seg_df[f"conv_{arm}"].to_numpy()
+        sizes = seg_df[f"users_{arm}"].to_numpy()
+        ci = 1.96 * np.sqrt(rates * (1.0 - rates) / sizes)
+        bars = ax.bar(pos + offset, rates, width=0.38, yerr=ci, capsize=6, color=ARM_COLORS[arm], label=f"Arm {arm}")
+        ax.bar_label(
+            bars,
+            labels=[f"{r:.1%}\nn = {k:,}" for r, k in zip(rates, sizes)],
+            padding=10,
+            fontsize=9,
+        )
+    ax.set_xticks(pos, seg_df["device"].str.capitalize())
+    ax.set_ylim(0, 0.18)
+    ax.yaxis.set_major_formatter(AXIS_PCT)
+    ax.set_xlabel("Client platform")
+    ax.set_ylabel("Conversion share")
+    indexed = seg_df.set_index("device")
+    mob, desk = indexed.loc["mobile"], indexed.loc["desktop"]
+    ax.set_title(
+        f"EXPLORATORY: mobile {mob['diff_pp']:+.2f} pp vs desktop {desk['diff_pp']:+.2f} pp\n"
+        "Non-confirmatory breakdown; excluded from launch gate"
+    )
+    ax.legend(frameon=False)
+    style_axes(ax)
+    write_png(fig, out_dir, FIGURE_FILES["devices"])
+
+
+# Analysis phases
+def audit_records(csv_path: Path) -> pd.DataFrame:
+    section_banner("STAGE 1: DATA INTEGRITY")
+    src = pd.read_csv(csv_path)
+    print("Dimensions:", src.shape)
+    print(f"\nTypes:\n{src.dtypes.to_string()}")
+    print(f"\nNull counts:\n{src.isna().sum().to_string()}")
+    dups = int(src.duplicated().sum())
+    print("\nExact duplicate rows:", dups)
+    print("Repeated user_id rows:", int(src["user_id"].duplicated().sum()))
+
+    unconverted = src["converted"] == 0
+    anomalies = {
+        "order amount without conversion": int((unconverted & (src["order_value_egp"] != 0)).sum()),
+        "refund without conversion": int((unconverted & (src["refunded"] == 1)).sum()),
+        "negative load time": int((src["page_load_seconds"] < 0).sum()),
+        "converted row with non-positive order": int(((src["converted"] == 1) & (src["order_value_egp"] <= 0)).sum()),
+    }
+    print("\nInvariant checks:")
+    for label, cnt in anomalies.items():
+        print(f"  {label}: {cnt}")
+
+    clean = src.drop_duplicates(keep="first").reset_index(drop=True)
+    print(f"\nAction: removed {dups} duplicate log rows (first occurrence retained).")
+    print("Action: zero invariant violations requiring row edits.")
+    print("Post-clean shape:", clean.shape, "| distinct users:", int(clean["user_id"].nunique()))
+    assert len(clean) == len(src) - dups and clean["user_id"].is_unique
+    return clean
+
+
+def audit_randomization(df: pd.DataFrame) -> None:
+    section_banner("STAGE 2: SRM & COVARIATE BALANCE")
+    arm_counts = df["group"].value_counts().sort_index()
+    srm_res = stats.chisquare(arm_counts.to_numpy())
+    print("Arm sizes:", arm_counts.to_dict())
+    print(f"SRM chi2={srm_res.statistic:.3f}, p={srm_res.pvalue:.4f}")
+    print("Status: 50/50 split holds." if srm_res.pvalue >= 0.01 else "Status: SRM alert; halt verdict.")
+
+    ct = pd.crosstab(df["group"], df["device"])
+    pct = pd.crosstab(df["group"], df["device"], normalize="index")
+    bal_res = stats.chi2_contingency(ct)
+    print(f"\nDevice proportions:\n{pct.round(4).to_string()}")
+    print(f"Balance chi2={bal_res.statistic:.3f}, dof={bal_res.dof}, p={bal_res.pvalue:.4f}")
+    print("Status: balanced across arms." if bal_res.pvalue >= ALPHA else "Status: imbalance detected.")
+
+
+def compute_summaries(df: pd.DataFrame):
+    section_banner("STAGE 3: DESCRIPTIVE METRICS")
+    buyers = df[df["converted"] == 1]
+    tbl = df.groupby("group").agg(users=("user_id", "count"), conversions=("converted", "sum"))
+    tbl["conversion_rate"] = (tbl["conversions"] / tbl["users"]).round(4)
+    orders = buyers.groupby("group")["order_value_egp"].agg(["mean", "median", "std", "skew"]).round(2)
+    print(tbl.join(orders.add_prefix("order_")).to_string())
+    print(f"\nLatency summary (s):\n{df.groupby('group')['page_load_seconds'].describe().round(3).to_string()}")
+
+    counts = SimpleNamespace(
+        hits_a=int(tbl.loc["A", "conversions"]),
+        size_a=int(tbl.loc["A", "users"]),
+        hits_b=int(tbl.loc["B", "conversions"]),
+        size_b=int(tbl.loc["B", "users"]),
+    )
+    counts.rate_a = counts.hits_a / counts.size_a
+    counts.rate_b = counts.hits_b / counts.size_b
+    return buyers, orders, counts
+
+
+def evaluate_conversion(df: pd.DataFrame, counts, rng: np.random.Generator):
+    section_banner("STAGE 4: PRIMARY CONVERSION TESTS")
+    ka, na, kb, nb = counts.hits_a, counts.size_a, counts.hits_b, counts.size_b
+    print(f"A: {ka}/{na} ({counts.rate_a:.4%}) | B: {kb}/{nb} ({counts.rate_b:.4%})")
+
+    p_pool = (ka + kb) / (na + nb)
+    se_pool = np.sqrt(p_pool * (1.0 - p_pool) * (1.0 / na + 1.0 / nb))
+    z_stat, z_p = pooled_prop_z(ka, na, kb, nb)
+    print(f"Pooled p={p_pool:.5f} | SE={se_pool:.5f} | z={z_stat:.4f} | p={z_p:.4f}")
+
+    chi2_val, chi2_p, _, _ = stats.chi2_contingency([[ka, na - ka], [kb, nb - kb]], correction=False)
+    print(f"Chi2={chi2_val:.4f} | z^2={z_stat ** 2:.4f} | p={chi2_p:.4f}")
+    assert np.isclose(chi2_val, z_stat ** 2)
+
+    conv_arr = df["converted"].to_numpy()
+    flag_b = (df["group"] == "B").to_numpy()
+    obs_gap = conv_arr[flag_b].mean() - conv_arr[~flag_b].mean()
+    null_gaps = np.empty(PERM_ITERS)
+    for i in range(PERM_ITERS):
+        perm = rng.permutation(conv_arr)
+        null_gaps[i] = perm[flag_b].mean() - perm[~flag_b].mean()
+    perm_p = float(np.mean(np.abs(null_gaps) >= abs(obs_gap)))
+    print(f"Permutation ({PERM_ITERS} draws): diff={obs_gap:.5f}, p={perm_p:.4f}")
+
+    table = pd.DataFrame(
+        {
+            "estimator": ["pooled z", "pearson chi2", f"permutation ({PERM_ITERS})"],
+            "stat": [round(z_stat, 4), round(chi2_val, 4), round(obs_gap, 5)],
+            "p_value": [round(z_p, 4), round(chi2_p, 4), round(perm_p, 4)],
+        }
+    )
+    table["verdict_0.05"] = np.where(table["p_value"] < ALPHA, "reject H0", "retain H0")
+    print(f"\n{table.to_string(index=False)}")
+
+    gap, lo, hi = unpooled_diff_ci(ka, na, kb, nb)
+    lift, lift_lo, lift_hi = gap / counts.rate_a, lo / counts.rate_a, hi / counts.rate_a
+    print(
+        f"\nDelta B - A: {gap * 100:.2f} pp, 95% CI [{lo * 100:.2f}, {hi * 100:.2f}] pp | zero inside: {lo <= 0 <= hi}"
+    )
+    print(
+        f"Relative lift: {lift:.2%}, 95% CI [{lift_lo:.2%}, {lift_hi:.2%}] | zero inside: {lift_lo <= 0 <= lift_hi}"
+    )
+    print(f"MDE ({MIN_LIFT * 100:.0f} pp) within CI: {lo <= MIN_LIFT <= hi}")
+    return SimpleNamespace(z=z_stat, z_p=z_p, chi_p=chi2_p, shuffle_p=perm_p, gap=gap, low=lo, high=hi, uplift=lift)
+
+
+def evaluate_secondary_and_guardrails(df: pd.DataFrame, buyers: pd.DataFrame, order_tbl: pd.DataFrame, rng: np.random.Generator):
+    section_banner(f"STAGE 5: SECONDARY & GUARDRAILS (Bonferroni alpha={BONFERRONI_CUTOFF:.4f})")
+
+    ord_a = buyers.loc[buyers["group"] == "A", "order_value_egp"].to_numpy()
+    ord_b = buyers.loc[buyers["group"] == "B", "order_value_egp"].to_numpy()
+    ord_t = stats.ttest_ind(ord_b, ord_a, equal_var=False)
+    ord_ci = ord_t.confidence_interval(confidence_level=0.95)
+    print(f"AOV: A={ord_a.mean():.2f} EGP (n={len(ord_a)}) | B={ord_b.mean():.2f} EGP (n={len(ord_b)})")
+    print(
+        f"  Welch t={ord_t.statistic:.3f}, p={ord_t.pvalue:.4f}, delta={ord_b.mean() - ord_a.mean():.2f} EGP "
+        f"[{ord_ci.low:.2f}, {ord_ci.high:.2f}] | {format_decision(ord_t.pvalue, BONFERRONI_CUTOFF)}"
+    )
+
+    for arm, arr in [("A", ord_a), ("B", ord_b)]:
+        boot_seed = int(rng.integers(0, 2**31 - 1))
+        boot = stats.bootstrap(
+            (arr,),
+            np.median,
+            n_resamples=10_000,
+            confidence_level=0.95,
+            method="percentile",
+            rng=np.random.default_rng(boot_seed),
+        )
+        print(
+            f"  median EGP {arm}: {order_tbl.loc[arm, 'median']:.2f} "
+            f"[{boot.confidence_interval.low:.2f}, {boot.confidence_interval.high:.2f}]"
+        )
+
+    ref_grp = buyers.groupby("group")["refunded"].sum()
+    ra, rb = int(ref_grp["A"]), int(ref_grp["B"])
+    na_o, nb_o = len(ord_a), len(ord_b)
+    rz, rp = pooled_prop_z(ra, na_o, rb, nb_o)
+    rgap, rlo, rhi = unpooled_diff_ci(ra, na_o, rb, nb_o)
+    r_fail = bool(rp < BONFERRONI_CUTOFF and rgap > 0)
+    print(f"\nRefunds: A={ra}/{na_o} ({ra / na_o:.2%}) | B={rb}/{nb_o} ({rb / nb_o:.2%})")
+    print(
+        f"  z={rz:.3f}, p={rp:.4f}, delta={rgap * 100:.2f} pp [{rlo * 100:.2f}, {rhi * 100:.2f}] pp "
+        f"| {format_decision(rp, BONFERRONI_CUTOFF)} | breached={r_fail}"
+    )
+
+    lat_a = df.loc[df["group"] == "A", "page_load_seconds"].to_numpy()
+    lat_b = df.loc[df["group"] == "B", "page_load_seconds"].to_numpy()
+    lat_t = stats.ttest_ind(lat_b, lat_a, equal_var=False)
+    lat_ci = lat_t.confidence_interval(confidence_level=0.95)
+    lgap = float(lat_b.mean() - lat_a.mean())
+    l_fail = bool(lat_t.pvalue < BONFERRONI_CUTOFF and lgap > 0)
+    print(f"\nLatency: A={lat_a.mean():.3f} s (n={len(lat_a)}) | B={lat_b.mean():.3f} s (n={len(lat_b)})")
+    print(
+        f"  Welch t={lat_t.statistic:.3f}, p={lat_t.pvalue:.3g}, delta={lgap:.3f} s "
+        f"[{lat_ci.low:.3f}, {lat_ci.high:.3f}] s ({lgap / lat_a.mean():.1%}) "
+        f"| {format_decision(lat_t.pvalue, BONFERRONI_CUTOFF)} | breached={l_fail}"
+    )
+
+    return SimpleNamespace(
+        basket_a=ord_a,
+        basket_b=ord_b,
+        basket_test=ord_t,
+        returns_a=ra,
+        returns_b=rb,
+        orders_a=na_o,
+        orders_b=nb_o,
+        return_z=rz,
+        return_p=rp,
+        return_low=rlo,
+        return_high=rhi,
+        returns_failed=r_fail,
+        speed_a=lat_a,
+        speed_b=lat_b,
+        speed_test=lat_t,
+        speed_gap=lgap,
+        speed_failed=l_fail,
+    )
+
+
+def run_mc_rejection(p_a: float, p_b: float, n_arm: int, runs: int, rng: np.random.Generator) -> float:
+    sig = 0
+    for _ in range(runs):
+        ca = int(rng.binomial(n_arm, p_a))
+        cb = int(rng.binomial(n_arm, p_b))
+        if contingency_p(ca, n_arm, cb, n_arm) < ALPHA:
+            sig += 1
+    return sig / runs
+
+
+def audit_power_and_fpr(df: pd.DataFrame, counts, rng: np.random.Generator) -> None:
+    section_banner("STAGE 6: POWER & TYPE-I SIMULATION")
+    n_req = estimate_arm_size(REF_CONV, REF_CONV + MIN_LIFT)
+    z_combo = stats.norm.ppf(1.0 - ALPHA / 2.0) + stats.norm.ppf(0.80)
+    p_mid = REF_CONV + MIN_LIFT / 2.0
+    print(f"Raw n/arm: {z_combo ** 2 * 2.0 * p_mid * (1.0 - p_mid) / (MIN_LIFT ** 2):.2f}")
+
+    daily_rate = len(df) / WINDOW_DAYS
+    days_needed = (2 * n_req) / daily_rate
+    weeks = int(np.ceil(days_needed / 7.0))
+    print(f"Horizon: {2 * n_req} / {daily_rate:.1f}/day = {days_needed:.1f} d -> {weeks} wk ({weeks * 7} d)")
+
+    half_n = estimate_arm_size(REF_CONV, REF_CONV + MIN_LIFT / 2.0)
+    print(f"Planned n/arm={n_req} | half-MDE n/arm={half_n} ({half_n / n_req:.2f}x)")
+
+    emp_power = run_mc_rejection(REF_CONV, REF_CONV + MIN_LIFT, n_req, MC_RUNS, rng)
+    emp_fpr = run_mc_rejection(REF_CONV, REF_CONV, n_req, MC_RUNS, rng)
+    print(f"Power ({MC_RUNS} runs, 10% vs 11%): {emp_power:.3f} | A/A FPR: {emp_fpr:.3f}")
+    print(f"Observed min arm size: {min(counts.size_a, counts.size_b):,}")
+
+
+def audit_peeking(df: pd.DataFrame, out_dir: Path, rng: np.random.Generator) -> None:
+    section_banner("STAGE 7: SEQUENTIAL PEEKING AUDIT")
+    rows = []
+    for day in range(1, WINDOW_DAYS + 1):
+        sub = df[df["visit_day"] <= day]
+        agg = sub.groupby("group")["converted"].agg(["sum", "count"])
+        rows.append(
+            {
+                "day": day,
+                "users": len(sub),
+                "p_value": contingency_p(
+                    int(agg.loc["A", "sum"]),
+                    int(agg.loc["A", "count"]),
+                    int(agg.loc["B", "sum"]),
+                    int(agg.loc["B", "count"]),
+                ),
+            }
+        )
+    timeline = pd.DataFrame(rows)
+    print(timeline.round(4).to_string(index=False))
+    hits = timeline.loc[timeline["p_value"] < ALPHA, "day"].tolist()
+    print("Sub-0.05 days:", hits or "none")
+    draw_pvalue_trajectory(timeline, hits, out_dir)
+
+    day_arm = len(df) // WINDOW_DAYS // 2
+    peeks_triggered = 0
+    for _ in range(PEEK_RUNS):
+        ca = np.cumsum(rng.binomial(day_arm, REF_CONV, WINDOW_DAYS))
+        cb = np.cumsum(rng.binomial(day_arm, REF_CONV, WINDOW_DAYS))
+        ns = day_arm * np.arange(1, WINDOW_DAYS + 1)
+        if any(contingency_p(int(ca[i]), int(ns[i]), int(cb[i]), int(ns[i])) < ALPHA for i in range(WINDOW_DAYS)):
+            peeks_triggered += 1
+    print(f"Optional stopping FPR ({PEEK_RUNS} A/A runs, {day_arm}/arm/day): {peeks_triggered / PEEK_RUNS:.3f}")
+
+
+def explore_device_slices(df: pd.DataFrame, out_dir: Path) -> None:
+    section_banner("STAGE 8: EXPLORATORY DEVICE SLICES")
+    recs = []
+    for platform in ["mobile", "desktop"]:
+        sub = df[df["device"] == platform]
+        agg = sub.groupby("group")["converted"].agg(["sum", "count"])
+        gap, lo, hi = unpooled_diff_ci(
+            int(agg.loc["A", "sum"]),
+            int(agg.loc["A", "count"]),
+            int(agg.loc["B", "sum"]),
+            int(agg.loc["B", "count"]),
+        )
+        recs.append(
+            {
+                "device": platform,
+                "users_A": int(agg.loc["A", "count"]),
+                "users_B": int(agg.loc["B", "count"]),
+                "conv_A": agg.loc["A", "sum"] / agg.loc["A", "count"],
+                "conv_B": agg.loc["B", "sum"] / agg.loc["B", "count"],
+                "diff_pp": gap * 100.0,
+                "ci_low_pp": lo * 100.0,
+                "ci_high_pp": hi * 100.0,
+            }
+        )
+    seg_df = pd.DataFrame(recs)
+    print(seg_df.round(4).to_string(index=False))
+    for row in seg_df.itertuples():
+        zero_state = "covers 0" if row.ci_low_pp <= 0 <= row.ci_high_pp else "excludes 0"
+        print(
+            f"EXPLORATORY [{row.device}]: B={row.conv_B:.2%} vs A={row.conv_A:.2%} "
+            f"({row.diff_pp:+.2f} pp, [{row.ci_low_pp:.2f}, {row.ci_high_pp:.2f}], {zero_state})"
+        )
+    draw_device_bars(seg_df, out_dir)
+
+
+def resolve_verdict(counts, conv_res, guard_res):
+    section_banner("STAGE 9: LAUNCH GATE & REVENUE TRANSLATION")
+    clear_lift = conv_res.z_p < ALPHA and not (conv_res.low <= 0 <= conv_res.high)
+    tripped = [lbl for lbl, flag in [("refunds", guard_res.returns_failed), ("latency", guard_res.speed_failed)] if flag]
+
+    if tripped:
+        verdict, note = "Do not launch", f"gate 1: guardrail tripped ({', '.join(tripped)})"
+    elif clear_lift and conv_res.low > 0:
+        verdict, note = "Launch", "gate 2: positive lift, CI > 0, guardrails clear"
+    elif clear_lift and conv_res.high < 0:
+        verdict, note = "Do not launch", "gate 3: negative lift"
+    elif conv_res.high < MIN_LIFT:
+        verdict, note = "Do not launch", "gate 4: CI below MDE"
+    else:
+        verdict, note = "Extend the test", "gate 5: inconclusive with MDE still plausible"
+
+    print(f"Primary p={conv_res.z_p:.4f} | CI [{conv_res.low * 100:.2f}, {conv_res.high * 100:.2f}] pp")
+    print("Tripped guardrails:", tripped or "none")
+    print("VERDICT:", verdict, "|", note)
+
+    scale = 100_000
+    print(f"Orders per {scale:,}: {conv_res.gap * scale:.0f} [{conv_res.low * scale:.0f}, {conv_res.high * scale:.0f}]")
+    rpv_a = counts.rate_a * guard_res.basket_a.mean()
+    rpv_b = counts.rate_b * guard_res.basket_b.mean()
+    print(
+        f"RPV (descriptive): A={rpv_a:.2f} | B={rpv_b:.2f} | delta={rpv_b - rpv_a:.2f} "
+        f"({rpv_b / rpv_a - 1:.1%}, {(rpv_b - rpv_a) * scale:,.0f} EGP/{scale:,})"
+    )
+    print(
+        f"AOV delta B - A: {guard_res.basket_b.mean() - guard_res.basket_a.mean():.2f} EGP "
+        f"({format_decision(guard_res.basket_test.pvalue, BONFERRONI_CUTOFF)})"
+    )
+    return SimpleNamespace(verdict=verdict, reason=note, value_a=rpv_a, value_b=rpv_b)
+
+
+def build_llm_prompt(counts, guard_res) -> None:
+    section_banner("STAGE 10: AGGREGATED LLM PROMPT")
+    sa, sb = guard_res.speed_a, guard_res.speed_b
+    txt = (
+        "14-day randomized grocery checkout experiment (aggregate stats only).\n"
+        f"Arm A: {counts.size_a:,} users, {counts.hits_a:,} purchases.\n"
+        f"Arm B: {counts.size_b:,} users, {counts.hits_b:,} purchases.\n"
+        f"Refunds/buyers: A {guard_res.returns_a}/{guard_res.orders_a:,}, B {guard_res.returns_b}/{guard_res.orders_b:,}.\n"
+        f"Load time (s): A mean={sa.mean():.3f} sd={sa.std(ddof=1):.3f} n={len(sa):,}; "
+        f"B mean={sb.mean():.3f} sd={sb.std(ddof=1):.3f} n={len(sb):,}.\n"
+        "Provide tests, Python snippets, and a launch verdict."
+    )
+    print(txt)
+
+
+def audit_llm_claims(counts, conv_res, guard_res, outcome) -> None:
+    section_banner("STAGE 11: LLM CLAIM VERIFICATION")
+    sa, sb = guard_res.speed_a, guard_res.speed_b
+    sum_t = stats.ttest_ind_from_stats(
+        sb.mean(), sb.std(ddof=1), len(sb),
+        sa.mean(), sa.std(ddof=1), len(sa),
+        equal_var=False,
+    )
+    rpv_delta = outcome.value_b / outcome.value_a - 1.0
+
+    rows = [
+        {
+            "claim": "Conversion A 9.93%, B 10.85%",
+            "recomputed": f"A {counts.rate_a:.2%}, B {counts.rate_b:.2%}",
+            "method": "counts / arm (stage 4)",
+            "verdict": "Accepted",
+        },
+        {
+            "claim": "+0.92 pp, relative lift ~9.2%",
+            "recomputed": f"{conv_res.gap * 100:.2f} pp, lift {conv_res.uplift:.2%}",
+            "method": "diff & ratio (stage 4)",
+            "verdict": "Accepted",
+        },
+        {
+            "claim": "z ~2.60, p ~0.009, sig at 0.05",
+            "recomputed": f"z={conv_res.z:.4f}, p={conv_res.z_p:.4f}, chi2_p={conv_res.chi_p:.4f}, perm_p={conv_res.shuffle_p:.4f}",
+            "method": "z / chi2 / perm (stage 4)",
+            "verdict": "Accepted",
+        },
+        {
+            "claim": "95% CI ~0.23 to 1.61 pp",
+            "recomputed": f"[{conv_res.low * 100:.2f}, {conv_res.high * 100:.2f}] pp",
+            "method": "unpooled Wald (stage 4)",
+            "verdict": "Accepted",
+        },
+        {
+            "claim": "Refunds 5.79% vs 5.88%, z ~0.11, p ~0.91",
+            "recomputed": (
+                f"{guard_res.returns_a / guard_res.orders_a:.2%} vs {guard_res.returns_b / guard_res.orders_b:.2%}, "
+                f"z={guard_res.return_z:.3f}, p={guard_res.return_p:.4f}"
+            ),
+            "method": "two-prop z (stage 5)",
+            "verdict": "Accepted",
+        },
+        {
+            "claim": "Refunds unaffected",
+            "recomputed": (
+                f"retain H0 at {BONFERRONI_CUTOFF:.4f}; "
+                f"CI [{guard_res.return_low * 100:.2f}, {guard_res.return_high * 100:.2f}] pp"
+            ),
+            "method": "guardrail CI (stage 5)",
+            "verdict": "Corrected",
+        },
+        {
+            "claim": "B 0.11 s (4.6%) slower, t ~7.7, p < 0.001",
+            "recomputed": (
+                f"{guard_res.speed_gap:.3f} s ({guard_res.speed_gap / sa.mean():.1%}), "
+                f"t={guard_res.speed_test.statistic:.3f}, p={guard_res.speed_test.pvalue:.3g}, "
+                f"summary_t={sum_t.statistic:.3f}"
+            ),
+            "method": "Welch t (stage 5)",
+            "verdict": "Accepted",
+        },
+        {
+            "claim": "Latency slowness negligible",
+            "recomputed": f"breached={guard_res.speed_failed} at alpha={BONFERRONI_CUTOFF:.4f}",
+            "method": "AB_PLAN guardrail",
+            "verdict": "Rejected",
+        },
+        {
+            "claim": "Launch variant B",
+            "recomputed": f"{outcome.verdict} ({outcome.reason})",
+            "method": "launch gate (stage 9)",
+            "verdict": "Rejected",
+        },
+        {
+            "claim": "~9% revenue gain at constant AOV",
+            "recomputed": (
+                f"AOV diff={guard_res.basket_b.mean() - guard_res.basket_a.mean():.2f} EGP "
+                f"(p={guard_res.basket_test.pvalue:.4f}); RPV shift={rpv_delta:+.1%} (descriptive)"
+            ),
+            "method": "Welch AOV & RPV (stages 5, 9)",
+            "verdict": "Corrected",
+        },
+    ]
+    ledger = pd.DataFrame(rows)
     assert ledger["verdict"].isin(["Accepted", "Corrected", "Rejected"]).all()
     with pd.option_context("display.max_colwidth", 120):
         print(ledger.to_string(index=False))
-    print("\nVerdicts:", ledger["verdict"].value_counts().to_dict())
-    print("Check of the inputs: every number in the prompt matches sections 3 to 5 above.")
-    print(f"Wording: the answer tests both guardrails at 0.05; with the planned family alpha {CORRECTED_LEVEL:.4f} "
-          f"refunds still fail to reject (p = {guard.return_p:.4f}) and page load is still significant (p = {guard.speed_test.pvalue:.3g}).")
+    print("\nCounts:", ledger["verdict"].value_counts().to_dict())
+    print(
+        f"Alpha check: refunds p={guard_res.return_p:.4f}, latency p={guard_res.speed_test.pvalue:.3g} "
+        f"vs Bonferroni {BONFERRONI_CUTOFF:.4f}."
+    )
 
 
-# Run every step in report order
-def main():
-    data = load_and_clean()
-    check_assignment(data)
-    buyers, basket_stats, totals = describe_groups(data)
-    plot_conversion(totals)
-    plot_order_values(buyers, basket_stats)
-    primary = analyse_conversion(data, totals)
-    guard = analyse_secondary(data, buyers, basket_stats)
-    plot_page_speed(guard)
-    audit_power(data, totals)
-    audit_peeking(data)
-    explore_devices(data)
-    outcome = apply_decision(totals, primary, guard)
-    show_ai_prompt(totals, guard)
-    verify_ai_claims(totals, primary, guard, outcome)
+def parse_cli() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Evaluate FreshKart checkout A/B dataset.")
+    parser.add_argument("--input", type=Path, default=DATA_FILE, help="Input CSV file")
+    parser.add_argument("--figures-dir", type=Path, default=PLOT_FOLDER, help="Output directory for PNG figures")
+    parser.add_argument("--seed", type=int, default=RNG_SEED, help="Seed for RNG draws")
+    return parser.parse_args()
+
+
+def execute(io_cfg: IOConfig, seed: int = RNG_SEED) -> None:
+    rng = np.random.default_rng(seed)
+    clean_df = audit_records(io_cfg.dataset_path)
+    audit_randomization(clean_df)
+    buyers, order_tbl, counts = compute_summaries(clean_df)
+
+    draw_conversion_plot(counts, io_cfg.output_dir)
+    draw_order_histograms(buyers, order_tbl, io_cfg.output_dir)
+
+    conv_res = evaluate_conversion(clean_df, counts, rng)
+    guard_res = evaluate_secondary_and_guardrails(clean_df, buyers, order_tbl, rng=rng)
+    draw_latency_histograms(guard_res, io_cfg.output_dir)
+
+    audit_power_and_fpr(clean_df, counts, rng)
+    audit_peeking(clean_df, io_cfg.output_dir, rng)
+    explore_device_slices(clean_df, io_cfg.output_dir)
+    outcome = resolve_verdict(counts, conv_res, guard_res)
+    build_llm_prompt(counts, guard_res)
+    audit_llm_claims(counts, conv_res, guard_res, outcome)
 
 
 if __name__ == "__main__":
-    main()
+    args = parse_cli()
+    execute(IOConfig(dataset_path=args.input, output_dir=args.figures_dir), seed=args.seed)
