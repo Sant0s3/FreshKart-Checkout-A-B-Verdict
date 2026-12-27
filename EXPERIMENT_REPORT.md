@@ -5,495 +5,241 @@
 **Project:** AMIT Course 2 – Independent Project (C2-T6-IP4)  
 **Data:** Simulated experiment
 
-> All findings in this report are based on simulated data. They should not be interpreted as results from a real business.
+> All findings are based on simulated data. They are not results from a real business.
+
+**Labels:** PRE-PLANNED marks analyses of the metrics and design set in `AB_PLAN.md`. EXPLORATORY marks analyses that were not planned and do not drive the decision.
 
 ## 1. Executive Summary
 
-The analysis does not support releasing the new one-page checkout in its current state.
+**Recommendation: Do not launch Version B in its current form.**
 
-The new design (B) achieved a higher purchase conversion rate than the existing three-step checkout (A). Conversion increased from 9.93% to 10.85%, representing an improvement of 0.92 percentage points. The 95% confidence interval ranges from 0.23 to 1.61 percentage points, indicating a statistically significant difference.
+The single-page checkout (B) raised conversion from 9.93% to 10.85%, a difference of 0.92 percentage points (95% CI 0.23 to 1.61, p = 0.0093). It also loaded 0.110 seconds more slowly (p = 1.58 × 10⁻¹⁴), which breaches the latency guardrail applied in this analysis.
 
-However, the new checkout also increased average page-loading time by 0.110 seconds. This difference is statistically significant and violates the page-speed condition established in the experiment plan.
+Keep the existing checkout, reduce the loading delay in B and test it again.
 
-Based on the agreed decision criteria, the conversion improvement is not sufficient to justify launching a version that fails a predefined performance requirement.
+## 2. Objectives and Design
 
-**Final recommendation:** Keep the existing checkout for now. Investigate the additional loading time, improve the new version, and evaluate it through another controlled experiment.
+The experiment asks whether a single-page checkout (B) leads more customers to complete a purchase than the three-step checkout (A), without harming refunds or page-load time. The Head of Growth chooses to launch, not launch or extend.
 
-## 2. Experiment Background and Objectives
-
-The purpose of this experiment was to evaluate whether replacing the current three-step checkout with a single-page experience would encourage more customers to complete their purchases.
-
-Two versions were compared:
-
-- **Version A:** The existing checkout, which requires users to complete three steps.
-- **Version B:** A redesigned checkout that combines the process into one page.
-
-The main business objective was to improve purchase conversion without introducing problems with refunds or website performance.
-
-The Head of Growth is responsible for choosing one of three outcomes: launch the new design, reject it, or continue testing.
-
-### 2.1 Experiment Configuration
-
-The experiment was designed before the results were available. The original plan, stored in `AB_PLAN.md`, was followed without changing its decision criteria after examining the data.
+### 2.1 Configuration (PRE-PLANNED)
 
 | Parameter | Configuration |
 |---|---|
 | Null hypothesis | H0: p_B = p_A |
 | Alternative hypothesis | H1: p_B ≠ p_A |
-| Test direction | Two-sided |
 | Primary metric | Purchase conversion rate |
 | Secondary metric | Average order value |
-| Guardrail metrics | Refund rate and page-loading time |
-| Randomization unit | Individual user |
+| Guardrails | Refund rate and page-load time |
+| Randomization unit | User |
 | Significance level | 0.05 |
-| Statistical power target | 0.80 |
+| Power target | 0.80 |
 | Minimum detectable effect | 1 percentage point |
 | Baseline conversion | 10% |
 | Required sample | 14,752 users per group |
-| Planned duration | 14 days |
 
-The sample-size calculation produced approximately 14,751.97 users for each group. This was rounded up to 14,752.
+*Source: `AB_PLAN.md`; `analysis.py` stage 6.*
 
-With 29,504 users in total and an estimated daily allocation of 2,142.9 users, the experiment required approximately 13.8 days. The planned duration was therefore set to 14 days.
+The sample-size formula gives 14,751.97 users per group, rounded up to 14,752. At 2,142.9 users a day, 29,504 users take about 13.8 days, which matches the 14-day test window.
 
-### 2.2 Decision Criteria
+### 2.2 Decision Rule
 
-The experiment used a fixed sample size and a single final evaluation on day 14.
+The rule uses the day-14 results and is applied in this order:
 
-The decision process followed these rules:
+1. **Do not launch** if a guardrail is significantly worse at 0.0167.
+2. **Launch** if conversion is significant at 0.05 and its whole confidence interval is above zero.
+3. **Do not launch** if conversion is significant and the whole interval is below zero.
+4. **Do not launch** if conversion is not significant and the upper limit is below 1 percentage point.
+5. Otherwise, **extend** the test.
 
-1. Reject the new design if either guardrail shows a statistically significant deterioration at the adjusted significance level of 0.0167.
-2. Approve the new design if the primary metric is significant at 0.05, its confidence interval is entirely above zero, and neither guardrail is violated.
-3. Reject the new design if the conversion difference is significant but the confidence interval is entirely below zero.
-4. Reject the new design if the conversion result is not significant and the upper confidence limit is below the 1-percentage-point minimum detectable effect.
-5. Otherwise, extend the experiment.
+Order value, refunds and latency are tested at a Bonferroni threshold of 0.05 / 3 = 0.0167.
 
-The secondary metric and two guardrails were treated as three separate statistical comparisons. A Bonferroni adjustment was therefore applied:
+*Source: `analysis.py` stage 9.*
 
-\[
-\alpha = \frac{0.05}{3} = 0.0167
-\]
+### 2.3 Changes After Seeing Data
 
-This adjustment reduces the risk of obtaining misleading positive results when evaluating several metrics.
+- The five-step decision rule was not recorded in the plan before the results were seen.
+- The data generator was corrected to use seed 42, duplicate seed 1 and two separate latency draws, as the brief requires. An earlier version used different seeds and a single draw.
 
-## 3. Dataset Preparation and Validation
+## 3. Data Validation
 
-The dataset was generated using `generate_data.py`, following the specifications in the project brief.
+`generate_data.py` creates 30,000 users and adds 150 duplicated rows, giving 30,150 rows and eight columns.
 
-The initial dataset contained 30,000 generated users. An additional 150 copied records were introduced, resulting in 30,150 rows and eight columns.
+### 3.1 Data Quality
 
-### 3.1 Data Quality Checks
-
-Several validation steps were performed before calculating the experiment results.
-
-| Validation | Finding | Action |
+| Check | Finding | Action |
 |---|---|---|
-| Missing values | No missing values | No changes required |
-| Duplicate records | 150 duplicated user records | Removed duplicated copies |
-| Orders from non-converters | None found | No correction required |
-| Refunds from non-converters | None found | No correction required |
-| Negative loading times | None found | No correction required |
+| Missing values | None | None |
+| Duplicate rows | 150 | Removed, first copy kept |
+| Orders without conversion | None | None |
+| Refunds without conversion | None | None |
+| Negative load times | None | None |
 
-The duplicate records were particularly important. Each duplicated row represented a user who had already appeared in the dataset. Keeping both copies would have caused some users to be counted more than once, which could affect the independence of the observations.
+Keeping duplicates would count some users twice. The clean dataset has 30,000 unique users.
 
-After removing the duplicated records, the final dataset contained 30,000 unique users.
+*Source: `analysis.py` stage 1.*
 
-### 3.2 Sample Ratio Check
+### 3.2 Sample Ratio and Balance
 
-The experiment was intended to allocate users equally between the two checkout versions.
+A received 14,954 users and B received 15,046. The sample ratio test against 50/50 gives chi-square = 0.282, p = 0.5953, so there is no evidence of allocation imbalance.
 
-The observed allocation was:
+Mobile users make up 64.71% of A and 64.34% of B (chi-square = 0.430, p = 0.5119), so device mix shows no significant imbalance.
 
-| Group | Assigned Users |
-|---|---:|
-| A | 14,954 |
-| B | 15,046 |
-| Total | 30,000 |
+*Source: `analysis.py` stage 2.*
 
-A chi-square goodness-of-fit test was used to compare the observed allocation against the expected 50/50 distribution.
+## 4. Primary Metric: Conversion (PRE-PLANNED)
 
-- Chi-square statistic: 0.282
-- p-value: 0.5953
-
-Since the p-value is considerably higher than 0.05, there is no evidence of an allocation imbalance.
-
-The sample distribution is consistent with the intended randomization procedure.
-
-### 3.3 Device Distribution
-
-Device type was also checked to make sure that one checkout version did not receive a noticeably different mix of mobile and desktop users.
-
-| Measurement | Version A | Version B |
-|---|---:|---:|
-| Mobile users | 64.71% | 64.34% |
-
-The chi-square test returned a statistic of 0.430 and a p-value of 0.5119.
-
-The difference is not statistically significant. Therefore, the device distribution does not indicate an imbalance between the two groups.
-
-## 4. Primary Metric: Purchase Conversion
-
-Purchase conversion was selected as the main measure of success.
-
-It represents the proportion of assigned users who completed a purchase.
-
-\[
-Conversion\ Rate = \frac{Purchases}{Total\ Users} \times 100
-\]
-
-### 4.1 Observed Results
-
-| Group | Users | Purchases | Conversion Rate |
+| Group | Users | Purchases | Conversion |
 |---|---:|---:|---:|
-| A – Three-step checkout | 14,954 | 1,485 | 9.93% |
-| B – One-page checkout | 15,046 | 1,632 | 10.85% |
+| A – three-step | 14,954 | 1,485 | 9.93% |
+| B – single-page | 15,046 | 1,632 | 10.85% |
 
-The one-page checkout recorded a higher conversion rate. The absolute difference between the two versions was approximately 0.92 percentage points.
-
-### 4.2 Statistical Testing
-
-Three statistical approaches were used to examine whether the observed improvement could reasonably be attributed to random variation.
-
-| Method | Test Result | p-value | Outcome |
+| Method | Result | p-value | Outcome |
 |---|---:|---:|---|
 | Pooled two-proportion z-test | z = 2.6006 | 0.0093 | Reject H0 |
-| Chi-square test (2×2) | 6.7631 | 0.0093 | Reject H0 |
-| Permutation test (10,000 shuffles) | Difference = 0.00916 | 0.0088 | Reject H0 |
+| Chi-square, no correction | 6.7631 | 0.0093 | Reject H0 |
+| Permutation, 10,000 shuffles | Difference = 0.00916 | 0.0088 | Reject H0 |
 
-All three approaches produced consistent conclusions.
+The difference is **+0.92 percentage points** (95% CI 0.23 to 1.61). The relative lift is 9.23% (approximate 95% CI 2.27% to 16.18%, treating A's rate as fixed).
 
-The p-values are below the predefined significance threshold of 0.05, providing evidence that the conversion rates differ between the two checkout experiences.
+All three methods agree. The interval excludes zero but includes values both well below and above the 1-point minimum detectable effect, so the size of the gain is uncertain.
 
-### 4.3 Measuring the Improvement
+![Conversion by variant](figures/variant_conversion_ci.png)
 
-The absolute conversion difference was:
+*Source: `analysis.py` stage 4; `variant_conversion_ci.png`.*
 
-**+0.92 percentage points**
+## 5. Secondary Metric: Average Order Value (PRE-PLANNED)
 
-The corresponding 95% confidence interval was:
-
-**0.23 to 1.61 percentage points**
-
-The relative improvement compared with the original checkout was approximately 9.23%, with a 95% confidence interval of 2.27% to 16.18%.
-
-Both confidence intervals exclude zero, supporting the conclusion that Version B achieved a positive conversion result.
-
-However, the interval also shows that the actual improvement is uncertain. The observed gain is approximately 0.92 percentage points, but the underlying improvement could be smaller or larger.
-
-The relative-lift interval was calculated by dividing the absolute confidence limits by Version A's conversion rate, treating that baseline rate as fixed.
-
-![Conversion rate comparison](figures/fig1_conversion_by_group.png)
-
-## 5. Secondary Metric: Average Order Value
-
-In addition to increasing the number of purchases, the experiment examined whether the checkout redesign affected how much customers spent per order.
-
-Average order value was calculated using customers who completed a purchase.
-
-### 5.1 Results
-
-| Measurement | Version A | Version B |
+| Among buyers | A | B |
 |---|---:|---:|
-| Number of converters | 1,485 | 1,632 |
-| Mean order value | 424.01 EGP | 409.99 EGP |
-| Median order value | 372.45 EGP | 358.04 EGP |
+| Buyers | 1,485 | 1,632 |
+| Mean (EGP) | 424.01 | 409.99 |
+| Median (EGP) | 372.45 | 358.04 |
+| Median 95% CI, bootstrap (EGP) | 360.82 to 386.39 | 346.73 to 371.41 |
 | Standard deviation | 225.21 | 224.92 |
 | Skewness | 1.54 | 1.78 |
 
-The median confidence intervals, calculated through bootstrap sampling, were:
+Welch's t-test gives t = -1.736, p = 0.0826 and a difference of -14.01 EGP (95% CI -29.84 to 1.81). This is not significant at 0.0167, so a change in order value is not established. Both distributions are right-skewed.
 
-- Version A: 360.77 to 386.49 EGP.
-- Version B: 346.51 to 371.69 EGP.
+![Order value distribution](figures/order_value_distributions.png)
 
-The distribution is positively skewed in both groups, which means that a smaller number of relatively expensive purchases influence the average.
+*Source: `analysis.py` stages 3 and 5; `order_value_distributions.png`.*
 
-### 5.2 Statistical Comparison
-
-Welch's independent two-sample t-test was used to compare the average order values.
-
-| Measurement | Result |
-|---|---:|
-| t-statistic | -1.736 |
-| p-value | 0.0826 |
-| Difference (B - A) | -14.01 EGP |
-| 95% confidence interval | -29.84 to 1.81 EGP |
-
-The p-value is higher than the adjusted significance threshold of 0.0167.
-
-Consequently, the experiment does not provide sufficient evidence to conclude that the checkout redesign changed average order value.
-
-Although Version B recorded a lower average, this difference should not be interpreted as a confirmed negative effect.
-
-![Order value distribution](figures/fig2_order_value_distribution.png)
-
-## 6. Guardrail Evaluation
-
-Guardrails were included to make sure that an improvement in conversion would not come at the expense of other important aspects of the customer experience.
-
-Both guardrails were evaluated using the adjusted significance level of 0.0167.
+## 6. Guardrails (PRE-PLANNED)
 
 ### 6.1 Refund Rate
 
-The refund rate was calculated among users who completed purchases.
-
-| Measurement | Version A | Version B |
+| Measure | A | B |
 |---|---:|---:|
 | Refunded orders | 86 | 96 |
-| Completed purchases | 1,485 | 1,632 |
+| Buyers | 1,485 | 1,632 |
 | Refund rate | 5.79% | 5.88% |
 
-The statistical comparison produced:
+z = 0.108, p = 0.9137, difference +0.09 points (95% CI -1.56 to 1.74).
 
-- z-statistic: 0.108
-- p-value: 0.9137
-- Difference: +0.09 percentage points
-- 95% confidence interval: -1.56 to 1.74 percentage points
+There is no evidence that B increased refunds, but this does not show the rates are equal.
 
-The result is not statistically significant.
+**Status: not breached.**
 
-There is therefore no evidence that Version B increased the refund rate. However, this does not prove that the two versions have identical refund performance.
+*Source: `analysis.py` stage 5.*
 
-**Guardrail status: Not breached.**
+### 6.2 Page-Load Time
 
-### 6.2 Page-Loading Time
-
-Website performance was the second guardrail.
-
-The average loading times were:
-
-| Group | Average Loading Time |
+| Group | Mean load time |
 |---|---:|
-| Version A | 2.405 seconds |
-| Version B | 2.515 seconds |
+| A | 2.405 s |
+| B | 2.515 s |
 
-Welch's t-test returned the following results:
+Welch's t-test gives t = 7.685, p = 1.58 × 10⁻¹⁴ and a delay of 0.110 s (95% CI 0.082 to 0.138), about 4.6% slower.
 
-- t-statistic: 7.685
-- p-value: 1.58 × 10⁻¹⁴
-- Difference: +0.110 seconds
-- 95% confidence interval: 0.082 to 0.138 seconds
+**Status: breached.**
 
-Version B was approximately 4.6% slower than Version A.
+![Page-load times](figures/latency_profiles.png)
 
-Unlike the refund comparison, this result is statistically significant at the adjusted threshold of 0.0167.
+*Source: `analysis.py` stage 5; `latency_profiles.png`.*
 
-The increase in loading time therefore represents a confirmed deterioration in the measured performance metric.
+## 7. Power and Monitoring
 
-**Guardrail status: Breached.**
+### 7.1 Power (PRE-PLANNED)
 
-![Page-loading time comparison](figures/fig5_page_load_by_group.png)
+In 4,000 simulations with 14,752 users per group, a true change from 10% to 11% was detected in **79.5%** of runs, close to the 80% target. In 4,000 A/A runs the false-positive rate was 4.8%.
 
-## 7. Statistical Power and Experiment Monitoring
+This means a real 1-point gain would be missed about one time in five. A non-significant result at this sample size would therefore not prove that B has no effect. The confidence interval would show which effects remain plausible.
 
-### 7.1 Power Analysis
+*Source: `analysis.py` stage 6.*
 
-The planned sample size was evaluated through simulation to check whether the experiment could detect the expected conversion improvement.
+### 7.2 Repeated Testing (EXPLORATORY)
 
-A total of 4,000 simulated experiments were performed using the planned sample size of 14,752 users per group.
+The cumulative p-value was below 0.05 on days 3, 5, 7 and 9 to 14. On day 3 it was 0.0193 with 6,436 users, then rose above 0.05 on day 4.
 
-For a conversion change from 10% to 11%, the estimated statistical power was:
+In 1,000 A/A simulations with 14 daily looks, stopping at the first p below 0.05 gave a false-positive rate of **18.8%**, far above 5%. The decision therefore uses day 14 only.
 
-**0.820 (82.0%)**
+![Cumulative p-value by day](figures/cumulative_pvalue_curve.png)
 
-This is slightly above the original target of 80%.
+*Source: `analysis.py` stage 7; `cumulative_pvalue_curve.png`.*
 
-An additional simulation was performed under an A/A scenario, where both groups had the same 10% conversion rate.
+## 8. Device Segments (EXPLORATORY)
 
-Across 4,000 simulated runs, the false-positive rate was:
+| Device | A users | A conversion | B users | B conversion | Difference (95% CI), points |
+|---|---:|---:|---:|---:|---|
+| Mobile | 9,676 | 8.72% | 9,680 | 10.01% | +1.29 (0.47 to 2.11) |
+| Desktop | 5,278 | 12.14% | 5,366 | 12.36% | +0.21 (-1.03 to 1.46) |
 
-**0.054 (5.4%)**
+EXPLORATORY: on mobile, the interval excludes zero, which suggests B converts better there.
 
-This is close to the intended significance level of 5%.
+EXPLORATORY: on desktop, the interval includes zero, so an improvement is not established.
 
-These simulations suggest that the selected sample size and testing approach were reasonably aligned with the experiment requirements.
+EXPLORATORY: the gap between mobile and desktop was not tested directly, so it should not be read as a confirmed difference. A new experiment that plans this comparison in advance is needed.
 
-### 7.2 Monitoring and Repeated Testing
+![Conversion by device](figures/device_split_conversion.png)
 
-Another important part of the analysis was checking what would happen if the results were examined repeatedly before the planned end date.
+*Source: `analysis.py` stage 8; `device_split_conversion.png`.*
 
-The cumulative daily p-values were below 0.05 on days 3, 5, 7, and every day from day 9 through day 14.
+## 9. AI-Assisted Verification
 
-On day 3, the p-value reached 0.0193 with only 6,436 users assigned.
+An AI assistant was given aggregated results only. Its ten claims were checked against the analysis, and the details are in `ai_verification_log.md`.
 
-If the team had stopped the experiment at that point, it could have declared Version B the winner prematurely.
+- **Accepted (6):** the conversion rates, lift, test result and interval, the refund rates, and the size of the latency delay.
+- **Corrected (2):** "refunds are unaffected", because non-significance does not show equivalence; and "about 9% more revenue", because revenue per visitor was 5.6% higher and only descriptive.
+- **Rejected (2):** that the delay is negligible, and that B should be launched.
 
-However, the p-value subsequently increased above 0.05 on days 4, 6, and 8.
-
-This illustrates why repeatedly checking significance without an appropriate sequential testing method can lead to unreliable decisions.
-
-A separate simulation examined 14 daily statistical checks across 1,000 A/A experiments. Stopping at the first p-value below 0.05 produced a false-positive rate of 22.3%.
-
-That is substantially higher than the nominal 5% significance level.
-
-For this reason, the final decision was based exclusively on the planned day-14 results.
-
-![Daily cumulative p-values](figures/fig3_cumulative_daily_pvalue.png)
-
-## 8. Exploratory Analysis by Device
-
-Device type was examined to identify whether the checkout redesign behaved differently for mobile and desktop users.
-
-It is important to distinguish these findings from the primary experiment results: device-level analysis was not included in the original plan.
-
-### 8.1 Mobile Users
-
-| Group | Users | Conversion |
-|---|---:|---:|
-| A | 9,676 | 8.72% |
-| B | 9,680 | 10.01% |
-
-The observed improvement was 1.29 percentage points, with a 95% confidence interval ranging from 0.47 to 2.11 percentage points.
-
-The interval excludes zero, suggesting a positive difference in this exploratory comparison.
-
-### 8.2 Desktop Users
-
-| Group | Users | Conversion |
-|---|---:|---:|
-| A | 5,278 | 12.14% |
-| B | 5,366 | 12.36% |
-
-The difference was approximately 0.21 percentage points.
-
-The 95% confidence interval ranged from -1.03 to 1.46 percentage points, which includes zero.
-
-There is not enough evidence to establish a conversion improvement among desktop users.
-
-### 8.3 Interpretation
-
-The results suggest that the new checkout may have a stronger conversion effect on mobile devices than on desktop devices.
-
-Nevertheless, this should be treated as a potential research direction rather than a confirmed finding.
-
-The device analysis was exploratory, and the smaller segment samples increase uncertainty. A separate experiment with device type defined in advance would be needed to investigate this difference properly.
-
-![Conversion by device](figures/fig4_conversion_by_device_segment.png)
-
-## 9. AI-Assisted Result Verification
-
-An AI assistant was given aggregated experiment results and asked to independently review the conclusions.
-
-The interaction and evaluation criteria were documented in `ai_verification_log.md`.
-
-The verification process produced three categories of observations.
-
-### 9.1 Claims Accepted
-
-Six claims were accepted because they agreed with the calculated results.
-
-These included:
-
-- The approximate z-statistic of 2.60.
-- The conversion p-value of approximately 0.009.
-- The confidence interval of 0.23 to 1.61 percentage points.
-- Other numerical findings from the experiment.
-
-### 9.2 Claims Requiring Correction
-
-Two statements required more precise interpretation.
-
-First, the statement that refunds were unchanged was revised. The correct interpretation is that the statistical test failed to reject the null hypothesis, with a confidence interval extending up to a possible increase of 1.74 percentage points.
-
-Second, the suggestion that revenue increased by approximately 9% was corrected.
-
-Revenue was not included as a predefined experiment metric. Although descriptive calculations indicated that revenue per visitor increased by 5.6%, this was not a statistically tested business outcome.
-
-### 9.3 Claims Rejected
-
-Two recommendations were rejected:
-
-- Describing the additional page-loading time as negligible.
-- Recommending the immediate launch of Version B.
-
-Both statements conflict with the predefined guardrail and the experiment's decision rules.
-
-The AI review was used as an additional verification step, not as a replacement for the statistical analysis.
+*Source: `analysis.py` stage 11.*
 
 ## 10. Business Recommendation
 
-After reviewing the primary metric, secondary metric, and both guardrails, the recommended decision is:
-
-**Do not launch Version B in its current form.**
-
-The reason is not a lack of conversion improvement. In fact, the new checkout produced a statistically significant increase in purchases.
-
-The issue is that the new version also caused a significant increase in page-loading time, violating a condition established before the experiment began.
+**Do not launch Version B in its current form.** Conversion improved, but the latency guardrail is breached.
 
 ### 10.1 Expected Conversion Impact
 
-If the performance issue can be resolved without removing the conversion improvement, the potential business impact could be meaningful.
+The measured difference corresponds to about **916 more orders per 100,000 visitors** (95% CI 226 to 1,607). This is a projection from simulated data and assumes the gain would survive a fix to the loading time.
 
-Based on the measured conversion difference, the estimated improvement is approximately:
+### 10.2 Revenue (EXPLORATORY)
 
-**916 additional orders for every 100,000 visitors.**
+Revenue per visitor was about 2.37 EGP higher in B, roughly 236,508 EGP per 100,000 visitors. It was not a planned metric and was not tested.
 
-The corresponding 95% confidence interval is approximately 226 to 1,607 additional orders.
+*Source: `analysis.py` stage 9.*
 
-These figures represent a projection based on the simulated experiment, not an observed result from a real business.
+### 10.3 Open Questions
 
-### 10.2 Revenue Considerations
-
-Average order value was not higher under Version B.
-
-The observed difference was -14.01 EGP, and the statistical test did not establish a significant change.
-
-The descriptive estimate of revenue per visitor was approximately 2.37 EGP higher for Version B, equivalent to around 236,508 EGP per 100,000 visitors.
-
-However, this is an observational calculation rather than a predefined, statistically tested outcome.
-
-Any future experiment should include revenue per visitor if management wants to use it as part of the launch decision.
-
-### 10.3 Remaining Questions
-
-The available results cannot establish:
-
-- Whether the additional 0.110 seconds causes customer dissatisfaction beyond what was measured.
-- Whether the conversion improvement would remain consistent over a longer period.
-- Whether Version B would retain its conversion advantage after the loading-time issue is resolved.
-
-These questions require further investigation.
+The results do not show whether the 0.110 s delay affects customer satisfaction, whether the conversion gain lasts, or whether it remains after the delay is fixed.
 
 ## 11. Limitations
 
-Several limitations should be considered before interpreting the results.
+1. The data are simulated.
+2. The 14-day window has no calendar information, so seasonality, campaigns and novelty effects were not studied.
+3. Repeat purchasing and retention were not measured.
+4. Revenue per visitor is descriptive only.
+5. No acceptable loading delay was defined, so any significant slowdown counts as a breach.
+6. The relative-lift interval ignores uncertainty in A's rate.
+7. Device segmentation was not planned.
 
-1. **Simulated data:** The dataset was generated for this project and does not represent actual FreshKart customers or transactions.
+## 12. Next Steps
 
-2. **Experiment duration:** The test covered 14 days without calendar information. Seasonal changes, marketing campaigns, and novelty effects were not considered.
-
-3. **User-level observations:** Each user was counted once after removing duplicates. The analysis therefore does not cover repeat purchasing behavior or customer retention.
-
-4. **Revenue measurement:** Revenue per visitor was not a predefined metric. Its calculated value is descriptive and should not be treated as a confirmed experiment result.
-
-5. **Page-speed tolerance:** The original plan did not define a practical acceptable increase in loading time. As a result, any statistically significant slowdown was treated as a guardrail violation.
-
-6. **Relative lift calculation:** The confidence interval for relative improvement treats the baseline conversion rate as fixed, which makes the interval slightly narrower than an approach that accounts for uncertainty in both rates.
-
-7. **Device segmentation:** Device type was examined after the primary analysis and was not part of the original experiment plan.
-
-## 12. Recommended Next Steps
-
-The following actions are recommended before considering another release.
-
-**1. Investigate the performance difference**
-
-Review the one-page checkout implementation to identify what caused the additional 0.110 seconds of loading time. Measure the updated version in a staging environment before running another experiment.
-
-**2. Conduct another controlled experiment**
-
-Once the performance issue has been addressed, repeat the A/B test using a newly documented plan. Keep the original decision framework, and establish a clearly defined acceptable page-loading tolerance.
-
-**3. Investigate the mobile results**
-
-If the product team is interested in the apparent mobile improvement, design a separate experiment that identifies device type as a predefined analysis dimension.
-
-**4. Include revenue in the next measurement plan**
-
-If revenue is important to the final business decision, define revenue per visitor as an official metric before collecting the next dataset.
+1. Find and fix the cause of the delay, then measure B in a staging environment.
+2. Record a new plan before collecting data, including the decision rule and an acceptable loading delay.
+3. If mobile performance matters, plan the device comparison in advance.
+4. If revenue matters, make revenue per visitor an official metric.
 
 ## 13. Reproducing the Analysis
-
-The project can be executed locally using the following environment:
 
 | Package | Version |
 |---|---|
@@ -503,30 +249,10 @@ The project can be executed locally using the following environment:
 | SciPy | 1.18.1 |
 | Matplotlib | 3.11.2 |
 
-Install the required dependencies from `requirements.txt`.
-
-Run the following commands from the project directory:
-
 ```bash
+pip install -r requirements.txt
 python generate_data.py
 python analysis.py
 ```
 
-### Execution Details
-
-- `generate_data.py` creates the simulated checkout dataset.
-- `analysis.py` performs the statistical calculations and generates the figures.
-- The generated dataset contains 30,150 rows and eight columns before duplicate removal.
-- Five figures are saved in the `figures/` directory.
-- All random operations use NumPy's `default_rng` with seed 42.
-- The complete analysis takes approximately 17 seconds to execute.
-
-Running both scripts reproduces the dataset and the numerical results presented in this report.
-
----
-
-**Final Conclusion**
-
-The one-page checkout demonstrated a measurable improvement in purchase conversion, but its performance cost prevented it from meeting the experiment's predefined requirements.
-
-The appropriate business decision is to retain the current checkout, investigate the loading-time regression, and test an optimized version before making a launch decision.
+Data generation uses seed 42, with `random_state=1` for the duplicated rows. The analysis also uses seed 42. Five figures are saved in `figures/`.

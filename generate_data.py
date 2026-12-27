@@ -17,8 +17,8 @@ class SimulationConfig:
     output_file: Path = DEFAULT_OUTPUT
     n_visitors: int = 30_000
     duplicate_rows: int = 150
-    master_seed: int = 20261227
-    repeat_seed: int = 77
+    master_seed: int = 42
+    repeat_seed: int = 1
     mobile_share: float = 0.65
     split_ratio_a: float = 0.50
 
@@ -47,15 +47,19 @@ def sample_orders_and_refunds(
     conversions: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     buyers = conversions == 1
-    order_values = np.round(np.where(buyers, rng.lognormal(mean=5.9, sigma=0.5, size=conversions.size), 0.0), 2)
+    baskets = rng.lognormal(mean=5.9, sigma=0.5, size=conversions.size)
+    order_values = np.round(np.where(buyers, baskets, 0.0), 2)
     refund_rates = np.where(variants == "A", 0.05, 0.065)
-    refunds = np.where(buyers & (rng.random(conversions.size) < refund_rates), 1, 0).astype(np.int64)
+    refunds = (buyers & (rng.random(conversions.size) < refund_rates)).astype(np.int64)
     return order_values, refunds
 
 
 def sample_latency(rng: np.random.Generator, variants: np.ndarray) -> np.ndarray:
-    scales = np.where(variants == "A", 0.60, 0.625)
-    return np.round(rng.gamma(shape=4.0, scale=scales, size=variants.size), 2)
+    # Two separate draws, A first and then B; each row keeps the draw for its arm.
+    n = variants.size
+    load_a = rng.gamma(shape=4.0, scale=0.60, size=n)
+    load_b = rng.gamma(shape=4.0, scale=0.625, size=n)
+    return np.round(np.where(variants == "A", load_a, load_b), 2)
 
 
 def generate_frame(cfg: SimulationConfig) -> pd.DataFrame:
@@ -88,12 +92,13 @@ def inject_duplicate_logs(df: pd.DataFrame, cfg: SimulationConfig) -> pd.DataFra
 
 
 def parse_args() -> SimulationConfig:
+    defaults = SimulationConfig()
     parser = argparse.ArgumentParser(description="Generate FreshKart A/B checkout CSV.")
-    parser.add_argument("--out", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--visitors", type=int, default=30_000)
-    parser.add_argument("--duplicates", type=int, default=150)
-    parser.add_argument("--seed", type=int, default=20261227)
-    parser.add_argument("--repeat-seed", type=int, default=77)
+    parser.add_argument("--out", type=Path, default=defaults.output_file)
+    parser.add_argument("--visitors", type=int, default=defaults.n_visitors)
+    parser.add_argument("--duplicates", type=int, default=defaults.duplicate_rows)
+    parser.add_argument("--seed", type=int, default=defaults.master_seed)
+    parser.add_argument("--repeat-seed", type=int, default=defaults.repeat_seed)
     args = parser.parse_args()
     return SimulationConfig(
         output_file=args.out,
